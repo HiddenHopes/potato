@@ -1,0 +1,13 @@
+# Render Blueprint for the Spud Strike game server (WebSockets + game rooms).
+# In Render: New > Blueprint, pick this repository.
+services:
+  - type: web
+    name: spud-strike
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
