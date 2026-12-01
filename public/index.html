@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Spud Strike</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Cellipse cx=%2216%22 cy=%2216%22 rx=%2211%22 ry=%2214%22 fill=%22%23a8743f%22/%3E%3Ccircle cx=%2212%22 cy=%2213%22 r=%222.5%22 fill=%22%23fff%22/%3E%3Ccircle cx=%2220%22 cy=%2213%22 r=%222.5%22 fill=%22%23fff%22/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Lilita+One&family=Nunito:wght@600;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/css/style.css">
+  <script src="/config.js"></script>
+  <script type="importmap">{ "imports": { "three": "/vendor/three.module.js" } }</script>
+</head>
+<body>
+  <canvas id="game"></canvas>
+
+  <!-- ===================== MAIN MENU ===================== -->
+  <div id="menu">
+    <div class="menu-inner">
+      <h1 class="logo">SPUD<span>STRIKE</span></h1>
+      <p class="tagline">The multiplayer potato shooter. Get mashed or get mashing.</p>
+      <div class="menu-grid">
+        <section class="panel">
+          <h2>Your Spud</h2>
+          <canvas id="preview" width="300" height="260"></canvas>
+          <label class="label" for="name">Name</label>
+          <input id="name" maxlength="16" placeholder="Enter a name" autocomplete="off">
+          <div class="label">Variety</div>
+          <div id="colors" class="swatches"></div>
+          <div class="label">Hat</div>
+          <div id="hats" class="chips"></div>
+        </section>
+
+        <section class="panel">
+          <div id="invite" class="invite-banner" hidden>
+            <div class="invite-icon" aria-hidden="true">🥔</div>
+            <div class="invite-text">
+              <small>You've been invited to</small>
+              <b id="inviteName"></b>
+            </div>
+            <button id="btnNoInvite" class="linkbtn" type="button">Not now</button>
+          </div>
+          <h2>Loadout</h2>
+          <div id="weapons" class="weapon-grid"></div>
+          <div class="label" id="modeLabel">Game mode</div>
+          <div id="modes" class="chips modes"></div>
+          <p id="modeNote" class="hint" hidden>The room's own mode is used if it's already running.</p>
+          <button id="btnPlay" class="btn big">PLAY</button>
+          <div id="menuMsg" role="status"></div>
+
+          <div class="friends">
+            <div class="friends-head">
+              <h3>Play with friends</h3>
+              <label class="check"><input type="checkbox" id="chkBots"> Fill with bots</label>
+            </div>
+            <div class="room-field">
+              <span class="room-prefix" id="roomPrefix"></span>
+              <input id="roomName" placeholder="room-name" maxlength="24" autocomplete="off" spellcheck="false" aria-label="Room name">
+            </div>
+            <div class="row">
+              <button id="btnCreate" class="btn">Create room</button>
+              <button id="btnJoin" class="btn alt">Join room</button>
+            </div>
+            <p class="hint">Pick any name, or leave it blank for a random code. Share the link and friends land straight in your room. Rooms have no bots unless you tick <b>Fill with bots</b> when creating one.</p>
+          </div>
+        </section>
+
+        <section class="panel howto">
+          <h2>How to play</h2>
+          <ul class="keys">
+            <li><kbd>W A S D</kbd> Move</li>
+            <li><kbd>Space</kbd> Jump</li>
+            <li><kbd>Mouse</kbd> Aim &amp; shoot</li>
+            <li><kbd>Right click</kbd> Aim down sights / scope</li>
+            <li><kbd>R</kbd> Reload</li>
+            <li><kbd>Q</kbd> / <kbd>1</kbd> <kbd>2</kbd> / <kbd>Wheel</kbd> Swap weapon</li>
+            <li><kbd>E</kbd> Throw a Hot Potato grenade</li>
+            <li><kbd>F</kbd> Peeler melee</li>
+            <li><kbd>Tab</kbd> Scoreboard</li>
+            <li><kbd>Enter</kbd> Chat</li>
+            <li><kbd>Esc</kbd> Pause / settings</li>
+          </ul>
+          <h3>Kill streaks</h3>
+          <ul class="streaks">
+            <li><b>3</b> Crispy Skin, +50 shield</li>
+            <li><b>5</b> Hot Fries, rapid fire</li>
+            <li><b>8</b> Golden Spud, heal, shield, speed</li>
+          </ul>
+          <p class="tip">Grab <span class="ammo-tag">ammo crates</span> and <span class="nade-tag">hot potatoes</span> around the map. Health regenerates when you stay out of fire.</p>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===================== HUD ===================== -->
+  <div id="hud" hidden>
+    <div id="crosshair"><i class="t"></i><i class="b"></i><i class="l"></i><i class="r"></i><i class="dot"></i></div>
+    <div id="hitmarker"><i></i><i></i><i></i><i></i></div>
+    <div id="scope" hidden><div class="lens"></div></div>
+    <div id="vignette"></div>
+    <div id="dmgdirs"></div>
+    <div id="top">
+      <div id="timer">8:00</div>
+      <div id="scoreline"></div>
+      <div id="hillinfo"></div>
+    </div>
+    <div id="roomcode"></div>
+    <div id="killfeed"></div>
+    <div id="streak"></div>
+    <div id="center-msg"></div>
+    <div id="health">
+      <div class="spud-icon"></div>
+      <div class="bar"><div id="hpfill"></div><div id="shfill"></div></div>
+      <span id="hptext">100</span>
+    </div>
+    <div id="ammo">
+      <div id="wname"></div>
+      <div class="ammo-count"><span id="mag">0</span><small> / <span id="reserve">0</span></small></div>
+      <div id="nades"></div>
+      <div id="perks"></div>
+    </div>
+    <div id="chat"><div id="chatlog"></div><input id="chatin" maxlength="120" hidden autocomplete="off" placeholder="Say something…"></div>
+    <div id="hillmarker" hidden><span class="diamond"></span><span id="hilldist"></span></div>
+    <div id="stats"></div>
+    <div id="board" hidden></div>
+  </div>
+
+  <div id="clickToPlay" class="overlay" hidden>
+    <div class="card">
+      <h2>Click to play</h2>
+      <p>Press Esc any time for settings</p>
+      <div class="invite-box">
+        <div class="label">Invite friends to <span class="invite-room"></span></div>
+        <div class="linkrow"><input class="invite-link" readonly aria-label="Invite link"><button class="btn copy-link" type="button">Copy</button></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="pause" class="overlay" hidden>
+    <div class="card">
+      <h2>Paused</h2>
+      <div class="invite-box">
+        <div class="label">Invite friends to <span class="invite-room"></span></div>
+        <div class="linkrow"><input class="invite-link" readonly aria-label="Invite link"><button class="btn copy-link" type="button">Copy</button></div>
+      </div>
+      <label class="slider">Mouse sensitivity <input id="sens" type="range" min="0.2" max="3" step="0.05"><output id="sensOut"></output></label>
+      <label class="slider">Field of view <input id="fov" type="range" min="60" max="110" step="1"><output id="fovOut"></output></label>
+      <label class="slider">Volume <input id="vol" type="range" min="0" max="1" step="0.05"><output id="volOut"></output></label>
+      <div class="label">Next spawn weapon</div>
+      <div id="pauseWeapons" class="weapon-grid small"></div>
+      <div class="row">
+        <button id="btnResume" class="btn">Resume</button>
+        <button id="btnLeave" class="btn alt">Leave game</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="death" class="overlay" hidden>
+    <div class="card">
+      <h2 id="deathTitle">You got mashed!</h2>
+      <p id="deathBy"></p>
+      <div class="label">Choose your weapon</div>
+      <div id="deathWeapons" class="weapon-grid small"></div>
+      <button id="btnRespawn" class="btn big" disabled>Respawn</button>
+    </div>
+  </div>
+
+  <div id="toast" role="status" hidden></div>
+
+  <div id="endscreen" class="overlay" hidden><div class="card wide" id="endcard"></div></div>
+
+  <script type="module" src="/js/main.js"></script>
+</body>
+</html>
