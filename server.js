@@ -25,7 +25,7 @@ const ROUTES = [
 ];
 // Room names: 2–24 letters, digits, "-" or "_". Names that clash with asset folders are reserved.
 const ROOM_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{1,23}$/;
-const RESERVED = new Set(['css', 'js', 'vendor', 'shared', 'index', 'favicon']);
+const RESERVED = new Set(['css', 'js', 'vendor', 'shared', 'index', 'favicon', 'api', 'health']);
 const ROOM_PATH = /^\/[A-Za-z0-9][A-Za-z0-9_-]{1,23}\/?$/;
 const EMPTY_ROOM_TTL = 10 * 60 * 1000; // private rooms survive this long with nobody in them
 const roomKey = name => String(name).toLowerCase();
@@ -43,6 +43,14 @@ const server = http.createServer((req, res) => {
     // used by the Vercel-hosted page to wake this server and by Render's health check
     res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
     res.end(JSON.stringify({ ok: true, rooms: rooms.size }));
+    return;
+  }
+  if (url.startsWith('/api/room/')) {
+    // who is in a room, for the invite banner (works cross-origin for the Vercel-hosted page)
+    const name = url.slice('/api/room/'.length);
+    const room = validRoomName(name) ? rooms.get(roomKey(name)) : null;
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(room ? { exists: true, ...room.summary() } : { exists: false }));
     return;
   }
   // "/" and share links like "/testroom" both serve the game page
@@ -88,21 +96,28 @@ function cleanName(n) {
 
 // ---------------------------------------------------------------- Room
 class Room {
-  constructor(code, mode, isPublic, bots) {
+  // mapChoice: a map index to always play, or -1 to rotate through every map
+  constructor(code, mode, isPublic, bots, mapChoice = -1) {
     this.code = code;
     this.mode = mode;
     this.isPublic = isPublic;
     this.botsEnabled = bots;
+    this.mapChoice = mapChoice;
     this.players = new Map();
     this.projectiles = [];
     this.projId = 1;
-    this.mapIndex = Math.floor(Math.random() * MAPS.length);
+    this.mapIndex = mapChoice >= 0 ? mapChoice : Math.floor(Math.random() * MAPS.length);
     this.tick = 0;
     this.startRound();
   }
 
   get cfg() { return MODES[this.mode]; }
   get map() { return MAPS[this.mapIndex]; }
+  nextMapIndex() { return this.mapChoice >= 0 ? this.mapChoice : (this.mapIndex + 1) % MAPS.length; }
+  summary() {
+    return { name: this.code, mode: this.mode, map: this.map.name, rotate: this.mapChoice < 0, max: MAX_PLAYERS,
+      players: [...this.players.values()].map(p => ({ name: p.name, bot: !!p.bot })) };
+  }
   humans() { return [...this.players.values()].filter(p => !p.bot); }
 
   startRound() {
@@ -455,7 +470,7 @@ class Room {
     const t = now();
     if (this.state === 'ended') {
       if (t >= this.restartAt) {
-        this.mapIndex = (this.mapIndex + 1) % MAPS.length;
+        this.mapIndex = this.nextMapIndex();
         this.startRound();
         this.broadcast({ t: 'round', map: this.mapIndex, ends: this.endsAt - t, players: [...this.players.values()].map(p => this.info(p)) });
         for (const p of this.players.values()) this.spawn(p);
@@ -625,7 +640,7 @@ class Room {
       winner = list.length ? list[0].name + ' wins!' : 'Round over';
     }
     this.projectiles = [];
-    this.broadcast({ t: 'end', winner, list, scores: this.teamScores, next: MAPS[(this.mapIndex + 1) % MAPS.length].name, in: 12 });
+    this.broadcast({ t: 'end', winner, list, scores: this.teamScores, next: MAPS[this.nextMapIndex()].name, in: 12 });
   }
 
   sendSnapshot() {
@@ -813,6 +828,7 @@ wss.on('connection', ws => {
       leave();
       const mode = MODES[m.mode] ? m.mode : 'ffa';
       const fail = msg => { ws.send(JSON.stringify({ t: 'err', m: msg })); room = null; };
+      const mapChoice = Number.isInteger(m.map) && m.map >= 0 && m.map < MAPS.length ? m.map : -1;
       const name = m.room ?? m.code; // "code" kept for older clients
       if (name) {
         if (!validRoomName(name)) return fail('Room names use 2–24 letters, numbers, - or _');
@@ -820,17 +836,18 @@ wss.on('connection', ws => {
         if (!room) {
           // share links and "Create" make the room on first use; the Join box only joins existing rooms
           if (!m.create) return fail(`Room "${name}" not found. Check the name, or create it.`);
-          room = new Room(name, mode, false, m.bots === true); // friends' rooms: no bots unless asked for
+          room = new Room(name, mode, false, m.bots === true, mapChoice); // friends' rooms: no bots unless asked for
           rooms.set(roomKey(name), room);
         }
         if (room.humans().length >= MAX_PLAYERS) return fail('Room is full');
       } else if (m.create) {
-        room = new Room(makeCode(), mode, false, m.bots === true);
+        room = new Room(makeCode(), mode, false, m.bots === true, mapChoice);
         rooms.set(roomKey(room.code), room);
       } else {
-        room = [...rooms.values()].find(r => r.isPublic && r.mode === mode && r.humans().length < MAX_PLAYERS);
+        room = [...rooms.values()].find(r => r.isPublic && r.mode === mode && r.humans().length < MAX_PLAYERS
+          && (mapChoice < 0 || r.mapChoice === mapChoice));
         if (!room) {
-          room = new Room(makeCode(), mode, true, true);
+          room = new Room(makeCode(), mode, true, true, mapChoice);
           rooms.set(roomKey(room.code), room);
         }
       }
@@ -839,7 +856,7 @@ wss.on('connection', ws => {
       room.addPlayer(player);
       room.balanceBots();
       room.send(player, {
-        t: 'welcome', id: player.id, code: room.code, mode: room.mode, map: room.mapIndex, pub: room.isPublic,
+        t: 'welcome', id: player.id, code: room.code, mode: room.mode, map: room.mapIndex, pub: room.isPublic, rotate: room.mapChoice < 0,
         players: [...room.players.values()].map(p => room.info(p)), ends: room.endsAt - now(), state: room.state,
       });
       if (room.state === 'playing') room.spawn(player);

@@ -24,7 +24,9 @@ const settings = { sens: store.get('sens', 1), fov: store.get('fov', 80), vol: s
 const profile = {
   name: store.get('name', ''), color: store.get('color', 0), hat: store.get('hat', 'none'),
   weapon: store.get('weapon', 'rifle'), mode: store.get('mode', 'ffa'),
+  map: store.get('map', -1), // -1 = rotate through every map
 };
+if (!Number.isInteger(profile.map) || profile.map < -1 || profile.map >= MAPS.length) profile.map = -1;
 if (!PRIMARIES.includes(profile.weapon)) profile.weapon = 'rifle';
 if (!MODES[profile.mode]) profile.mode = 'ffa';
 A.setVolume(settings.vol);
@@ -35,6 +37,8 @@ const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPrefere
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
 renderer.autoClear = false;
 
 const scene = new THREE.Scene();
@@ -95,13 +99,31 @@ const pname = id => G.players.get(id)?.info.name ?? '???';
 const teamColor = info => (isTeams() && info.team >= 0 ? TEAMS[info.team].color : '#fff4e2');
 
 // ---------------------------------------------------------------- menu UI
+// 0..1 ratings shown as bars on the loadout cards
+function weaponStats(w) {
+  const dmg = w.dmg * w.pellets;
+  const rpm = 60000 / w.rate;
+  const range = w.kind === 'proj' ? 60 : w.fall[1];
+  return [
+    ['Damage', clamp(dmg / 110, 0.08, 1)],
+    ['Fire rate', clamp(Math.sqrt(rpm / 1000), 0.08, 1)],
+    ['Range', clamp(Math.sqrt(range / 200), 0.08, 1)],
+    ['Mobility', clamp((w.speed - 0.86) / 0.24, 0.08, 1)],
+  ];
+}
+
+const icons = { guns: {}, maps: {} }; // data URLs, filled in by makeIcons()
+
 function buildWeaponGrid(el, small, onPick) {
   el.innerHTML = '';
   for (const key of PRIMARIES) {
     const w = WEAPONS[key];
     const b = document.createElement('button');
     b.className = 'weapon' + (profile.weapon === key ? ' sel' : '');
-    b.innerHTML = `<b>${w.name}</b><span>${w.desc}</span>`;
+    const stats = small ? '' : `<div class="wstats">${weaponStats(w).map(([n, v]) =>
+      `<div class="wstat"><span>${n}</span><i><em style="width:${Math.round(v * 100)}%"></em></i></div>`).join('')}</div>`;
+    b.innerHTML = `<div class="wicon" data-gun="${key}">${icons.guns[key] ? `<img src="${icons.guns[key]}" alt="">` : ''}</div>
+      <div class="wtext"><b>${w.name}</b><span class="wtype">${w.type}</span>${small ? '' : `<span class="wdesc">${w.desc}</span>`}</div>${stats}`;
     b.onclick = () => {
       profile.weapon = key;
       store.set('weapon', key);
@@ -163,6 +185,12 @@ function initMenu() {
     modes.appendChild(b);
   }
 
+  buildMapGrid();
+  $('btnHelp').onclick = () => { $('help').hidden = false; };
+  $('btnHelpClose').onclick = () => { $('help').hidden = true; };
+  $('help').addEventListener('click', e => { if (e.target === $('help')) $('help').hidden = true; });
+  for (const b of document.querySelectorAll('.leave-game')) b.onclick = e => { e.stopPropagation(); leaveGame(); };
+
   // PLAY = quick match, or join the invited room when opened from a share link
   $('btnPlay').onclick = () => G.invite
     ? joinGame({ room: G.invite, create: true, bots: $('chkBots').checked })
@@ -214,15 +242,119 @@ function initMenu() {
   bindSlider('fov', 'fov', v => String(v));
   bindSlider('vol', 'vol', v => Math.round(v * 100) + '%', v => A.setVolume(v));
 
-  $('btnResume').onclick = lock;
+  $('btnResume').onclick = () => { if (me.alive && G.state === 'playing') lock(); else closePause(); };
   $('btnLeave').onclick = () => leaveGame();
   $('clickToPlay').onclick = lock;
   $('btnRespawn').onclick = requestRespawn;
 }
 
+// ---------------------------------------------------------------- map picker
+function buildMapGrid() {
+  const el = $('maps');
+  el.innerHTML = '';
+  const options = [{ i: -1, name: 'All maps', desc: 'A new map every round' }, ...MAPS.map((m, i) => ({ i, name: m.name, desc: m.desc }))];
+  for (const o of options) {
+    const b = document.createElement('button');
+    b.className = 'mapcard' + (profile.map === o.i ? ' sel' : '');
+    b.dataset.map = o.i;
+    const thumb = o.i < 0
+      ? '<div class="mapthumb rotate"><span>🔁</span></div>'
+      : `<div class="mapthumb">${icons.maps[o.i] ? `<img src="${icons.maps[o.i]}" alt="">` : ''}</div>`;
+    b.innerHTML = `${thumb}<b>${esc(o.name)}</b><small>${esc(o.desc)}</small>`;
+    b.onclick = () => {
+      profile.map = o.i; store.set('map', o.i);
+      for (const c of el.children) c.classList.toggle('sel', Number(c.dataset.map) === o.i);
+      if (o.i >= 0) showMenuMap(o.i);
+    };
+    el.appendChild(b);
+  }
+}
+
+// ---------------------------------------------------------------- icons
+// Renders each gun and map once into small images used by the menu and HUD.
+function makeIcons() {
+  let r;
+  try {
+    r = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
+  } catch { return; }
+  r.toneMapping = THREE.ACESFilmicToneMapping;
+  r.toneMappingExposure = 1.2;
+  const lightUp = s => {
+    s.add(new THREE.HemisphereLight(0xffffff, 0x886644, 2));
+    const d = new THREE.DirectionalLight(0xffffff, 2.2);
+    d.position.set(2, 4, 3);
+    s.add(d);
+  };
+
+  // guns: side view, framed by their bounding box
+  r.setSize(240, 110, false);
+  for (const key of [...PRIMARIES, 'pistol']) {
+    const s = new THREE.Scene();
+    lightUp(s);
+    const gun = M.buildGun(key);
+    gun.rotation.y = -Math.PI / 2; // muzzle to the right
+    s.add(gun);
+    const box = new THREE.Box3().setFromObject(gun);
+    const c = box.getCenter(new THREE.Vector3()), sz = box.getSize(new THREE.Vector3());
+    const half = Math.max(sz.x / 2 / (240 / 110), sz.y / 2) * 1.12;
+    const cam = new THREE.OrthographicCamera(-half * 240 / 110, half * 240 / 110, half, -half, 0.01, 10);
+    cam.position.set(c.x, c.y + 0.02, c.z + 2);
+    cam.lookAt(c.x, c.y, c.z);
+    r.setClearColor(0x000000, 0);
+    r.render(s, cam);
+    icons.guns[key] = r.domElement.toDataURL('image/png');
+    disposeTree(s);
+  }
+
+  // maps: aerial view
+  r.setSize(320, 180, false);
+  MAPS.forEach((m, i) => {
+    const s = new THREE.Scene();
+    lightUp(s);
+    s.background = new THREE.Color(m.sky);
+    s.add(M.buildMapMeshes(m));
+    const cam = new THREE.PerspectiveCamera(45, 320 / 180, 0.5, 400);
+    const d = m.size * 1.35;
+    cam.position.set(d * 0.75, d * 0.95, d * 0.75);
+    cam.lookAt(0, -2, 0);
+    r.render(s, cam);
+    icons.maps[i] = r.domElement.toDataURL('image/jpeg', 0.85);
+    disposeTree(s);
+  });
+  r.dispose();
+  r.forceContextLoss();
+
+  // drop the images into anything already on screen
+  for (const el of document.querySelectorAll('.wicon[data-gun]')) {
+    if (!el.firstChild && icons.guns[el.dataset.gun]) el.innerHTML = `<img src="${icons.guns[el.dataset.gun]}" alt="">`;
+  }
+  buildMapGrid();
+  updateWeaponIcon(true);
+}
+
+// ---------------------------------------------------------------- menu backdrop
+// While the menu is open, the selected map slowly turns behind it.
+function showMenuMap(i) {
+  if (G.inGame) return;
+  if (G.map !== MAPS[i]) loadMap(i);
+}
+function renderMenuBackdrop(t, dt) {
+  if (!G.map) showMenuMap(profile.map >= 0 ? profile.map : 0);
+  const a = t / 26000, d = G.map.size * 1.05;
+  camera.position.set(Math.cos(a) * d, 16 + Math.sin(t / 9000) * 3, Math.sin(a) * d);
+  camera.fov = 60;
+  camera.updateProjectionMatrix();
+  camera.lookAt(0, 1, 0);
+  sun.position.set(30, 50, 20);
+  sun.target.position.set(0, 0, 0);
+  animateWorld(dt);
+  renderer.clear();
+  renderer.render(scene, camera);
+}
+
 // ---------------------------------------------------------------- room links
 const ROOM_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{1,23}$/;
-const RESERVED_ROOMS = new Set(['css', 'js', 'vendor', 'shared', 'index', 'favicon']);
+const RESERVED_ROOMS = new Set(['css', 'js', 'vendor', 'shared', 'index', 'favicon', 'api', 'health']);
 const roomLink = name => `${location.origin}/${encodeURIComponent(name)}`;
 
 function roomFromPath() {
@@ -237,8 +369,26 @@ function setInvite(name) {
   $('inviteName').textContent = name || '';
   $('btnPlay').textContent = name ? 'JOIN ROOM' : 'PLAY';
   $('modeNote').hidden = !name;
-  if (name) $('roomName').value = name;
+  $('invitePlayers').innerHTML = '';
+  if (name) { $('roomName').value = name; loadInviteInfo(name); }
   else if (location.pathname !== '/') history.replaceState(null, '', '/' + location.search);
+}
+
+// Show who is already in the invited room (and its mode and map) before joining
+async function loadInviteInfo(name) {
+  const el = $('invitePlayers');
+  el.innerHTML = '<span class="muted">Checking the room…</span>';
+  let info;
+  try {
+    const r = await fetch(`${serverHttp}/api/room/${encodeURIComponent(name)}`, { cache: 'no-store' });
+    info = await r.json();
+  } catch { el.innerHTML = ''; return; }
+  if (G.invite !== name) return;
+  if (!info.exists) { el.innerHTML = '<span class="muted">Nobody here yet. You\'ll open the room with your selected mode and map.</span>'; return; }
+  const humans = info.players.filter(p => !p.bot);
+  const chips = info.players.map(p => `<span class="pchip${p.bot ? ' bot' : ''}">${esc(p.name)}${p.bot ? ' <small>bot</small>' : ''}</span>`).join('');
+  el.innerHTML = `<div class="invite-meta">${esc(MODES[info.mode]?.name ?? info.mode)} · ${esc(info.map)}${info.rotate ? ' (rotating)' : ''} · ${humans.length}/${info.max} players</div>
+    <div class="pchips">${chips || '<span class="muted">Empty right now</span>'}</div>`;
 }
 
 function fillInvite() {
@@ -271,7 +421,7 @@ function toast(text) {
 }
 
 function updateRoomLabel() {
-  $('roomcode').textContent = `${G.pub ? 'Public' : 'Private'} room ${G.room} · ${MODES[G.mode].name} · ${G.map.name} · Esc to invite`;
+  $('roomcode').innerHTML = `<b>${G.pub ? 'Public' : 'Private'} room ${esc(G.room)}</b> · ${MODES[G.mode].name} · ${esc(G.map.name)}${G.rotate ? '' : ' only'} <span class="hint-key">Esc: menu &amp; invite</span>`;
 }
 
 // menu potato preview
@@ -356,7 +506,7 @@ async function joinGame(opts) {
   $('menuMsg').textContent = 'Connecting…';
   try { await wakeServer(); await connect(); } catch (e) { $('menuMsg').textContent = e.message; return; }
   $('menuMsg').textContent = '';
-  send({ t: 'join', name: profile.name, color: profile.color, hat: profile.hat, weapon: profile.weapon, mode: profile.mode, ...opts });
+  send({ t: 'join', name: profile.name, color: profile.color, hat: profile.hat, weapon: profile.weapon, mode: profile.mode, map: profile.map, ...opts });
 }
 
 function handle(m) {
@@ -404,6 +554,7 @@ function onWelcome(m) {
   G.myId = m.id;
   G.room = m.code;
   G.pub = m.pub;
+  G.rotate = m.rotate !== false;
   G.mode = m.mode;
   G.state = m.state;
   G.endsAt = nowMs() + m.ends;
@@ -437,6 +588,10 @@ function leaveGame(msg) {
   $('menuMsg').textContent = msg || '';
   // keep the room name handy so they can rejoin with one click
   if (G.room && !G.pub) $('roomName').value = G.room;
+  // back to the slowly turning menu view of the selected map
+  G.mode = 'ffa';
+  $('roster').innerHTML = ''; $('roster').dataset.v = '';
+  loadMap(profile.map >= 0 ? profile.map : G.mapIndex);
   setInvite(null);
 }
 
@@ -445,18 +600,30 @@ const pickupGroup = new THREE.Group();
 scene.add(pickupGroup);
 
 function disposeTree(o) {
-  o.traverse(c => { if (c.isMesh && c.geometry) c.geometry.dispose(); });
+  const mats = new Set();
+  o.traverse(c => {
+    if (!c.isMesh) return;
+    c.geometry?.dispose();
+    if (c.material && !c.material.userData.keep) mats.add(c.material);
+  });
+  for (const m of mats) m.dispose(); // shared map textures are flagged "keep"
 }
 
+const SUN_DIR = new THREE.Vector3(30, 50, 20).normalize();
 function loadMap(idx) {
   if (G.world) { scene.remove(G.world); disposeTree(G.world); }
   G.mapIndex = idx;
   G.map = MAPS[idx];
-  G.world = M.buildMapMeshes(G.map);
+  G.world = new THREE.Group();
+  G.world.add(M.buildMapMeshes(G.map), M.buildScenery(G.map), M.buildSky(G.map.sky, G.map.fog, SUN_DIR));
+  G.clouds = M.buildClouds();
+  G.world.add(G.clouds);
   scene.add(G.world);
-  scene.background = new THREE.Color(G.map.sky);
-  scene.fog = new THREE.Fog(G.map.fog, 70, 200);
+  scene.background = new THREE.Color(G.map.fog);
+  scene.fog = new THREE.Fog(G.map.fog, 60, 300);
   sun.color.set(G.map.sun);
+  hemi.color.set(G.map.sky);
+  hemi.groundColor.set(G.map.theme === 'snow' ? 0x9fb4c8 : G.map.theme === 'canyon' ? 0x9a6a44 : 0x6a5a3a);
 
   pickupGroup.clear();
   G.pickupMeshes = G.map.pickups.map(pk => {
@@ -783,19 +950,38 @@ function lock() {
   } catch { /* ignore */ }
 }
 
+let unlockedAt = 0;
+function openPause() {
+  refreshWeaponGrid($('pauseWeapons'));
+  renderPauseRoster();
+  $('pause').hidden = false;
+  $('clickToPlay').hidden = true;
+}
+function closePause() {
+  $('pause').hidden = true;
+  if (me.alive && G.state === 'playing' && !G.locked) $('clickToPlay').hidden = false;
+}
+
 document.addEventListener('pointerlockchange', () => {
   G.locked = document.pointerLockElement === canvas;
   if (G.locked) {
     $('clickToPlay').hidden = true;
     $('pause').hidden = true;
   } else {
+    unlockedAt = nowMs();
     input.mouseDown = input.rightDown = false;
     input.keys = {};
-    if (G.inGame && me.alive && G.state === 'playing' && !G.chatOpen) {
-      refreshWeaponGrid($('pauseWeapons'));
-      $('pause').hidden = false;
-    }
+    if (G.inGame && me.alive && G.state === 'playing' && !G.chatOpen) openPause();
   }
+});
+
+// Esc works everywhere in a match: open the menu (with Leave game), or close it again.
+// While the mouse is captured the browser uses Esc to release it, which opens the menu above.
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape' || !G.inGame || G.chatOpen || G.locked) return;
+  if (nowMs() - unlockedAt < 300) return; // same key press that just released the mouse
+  if (!$('help').hidden) { $('help').hidden = true; return; }
+  if ($('pause').hidden) openPause(); else closePause();
 });
 
 canvas.addEventListener('mousedown', e => {
@@ -1239,8 +1425,11 @@ function addKillfeed(m) {
   el.className = 'kf' + (m.k === G.myId || m.v === G.myId ? ' me' : '');
   const k = G.players.get(m.k)?.info, v = G.players.get(m.v)?.info;
   const vn = v ? `<span style="color:${teamColor(v)}">${esc(v.name)}</span>` : '???';
+  const wpn = icons.guns[m.w]
+    ? `<img class="kf-gun" src="${icons.guns[m.w]}" alt="${esc(weaponLabel(m.w))}" title="${esc(weaponLabel(m.w))}">`
+    : `<span class="w">${esc(weaponLabel(m.w))}</span>`;
   if (m.k === m.v || !k) el.innerHTML = `${vn}<span class="w">got mashed by ${esc(weaponLabel(m.w))}</span>`;
-  else el.innerHTML = `<span style="color:${teamColor(k)}">${esc(k.name)}</span><span class="w">[${esc(weaponLabel(m.w))}${m.hd ? ' ✶' : ''}]</span>${vn}`;
+  else el.innerHTML = `<span style="color:${teamColor(k)}">${esc(k.name)}</span>${wpn}${m.hd ? '<span class="kf-hd" title="Headshot">✶</span>' : ''}${vn}`;
   const feed = $('killfeed');
   feed.appendChild(el);
   while (feed.children.length > 5) feed.firstChild.remove();
@@ -1294,6 +1483,52 @@ function renderBoard() {
       `<div style="flex:1"><div style="color:${TEAMS[t].color};font-weight:800;margin-bottom:4px">${TEAMS[t].name}: ${G.teamScores[t]}</div>${table(list.filter(i => i.team === t))}</div>`).join('') + '</div>';
   } else html += table(list);
   $('board').innerHTML = html;
+}
+
+// Everyone in the room, best first. Used by the always-on HUD list and the pause menu.
+function rosterRows(limit) {
+  const list = [...G.players.values()].map(p => p.info).sort((a, b) => b.score - a.score || b.kills - a.kills || a.id - b.id);
+  const rows = list.slice(0, limit).map((i, n) => {
+    const p = G.players.get(i.id);
+    const mine = i.id === G.myId;
+    const dead = mine ? !me.alive : !p?.alive;
+    const team = isTeams() && i.team >= 0 ? ` style="--team:${TEAMS[i.team].color}"` : '';
+    return `<li class="${mine ? 'me' : ''}${dead ? ' dead' : ''}${team ? ' team' : ''}"${team}>
+      <span class="rk">${n + 1}</span><span class="dot" style="background:${COLORS[i.color]?.hex ?? '#c8a165'}"></span>
+      <span class="nm">${esc(i.name)}${i.bot ? '<small>bot</small>' : ''}</span><span class="sc">${i.score}</span></li>`;
+  }).join('');
+  return { rows, count: list.length, more: Math.max(0, list.length - limit) };
+}
+
+let rosterNext = 0;
+function renderRoster(force) {
+  const t = nowMs();
+  if (!force && t < rosterNext) return;
+  rosterNext = t + 300;
+  const { rows, count, more } = rosterRows(8);
+  const html = `<div class="roster-head"><span>Players</span><b>${count}/12</b></div><ol>${rows}</ol>${more ? `<div class="roster-more">+${more} more · Tab</div>` : ''}`;
+  const el = $('roster');
+  if (el.dataset.v !== html) { el.innerHTML = html; el.dataset.v = html; }
+}
+
+function renderPauseRoster() {
+  const { rows, count } = rosterRows(12);
+  $('pauseRoster').innerHTML = `<div class="label">In this room (${count})</div><ol class="roster-list">${rows}</ol>`;
+}
+
+let shownGun = null;
+function updateWeaponIcon(force) {
+  if (!G.inGame) return;
+  const key = curKey();
+  if (!force && key === shownGun) return;
+  shownGun = key;
+  const el = $('wicon');
+  el.innerHTML = icons.guns[key] ? `<img src="${icons.guns[key]}" alt="">` : '';
+}
+
+// Slow ambient motion: drifting clouds
+function animateWorld(dt) {
+  if (G.clouds) G.clouds.rotation.y += dt * 0.004;
 }
 
 let fps = 0, fpsAcc = 0, fpsN = 0;
@@ -1351,7 +1586,9 @@ function updateHud(dt) {
   // ammo
   const w = W();
   const a = me.ammo[me.slot] || { mag: 0, reserve: 0 };
-  $('wname').textContent = w.name + (me.reloadingUntil ? ' · reloading' : '');
+  $('wname').innerHTML = `${esc(w.name)} <small>${esc(w.type)}</small>${me.reloadingUntil ? ' <em>reloading</em>' : ''}`;
+  updateWeaponIcon();
+  renderRoster();
   $('mag').textContent = a.mag;
   $('reserve').textContent = a.reserve;
   $('nades').textContent = `Hot Potatoes: ${'●'.repeat(me.nades)}${'○'.repeat(Math.max(0, GRENADE.max - me.nades))}`;
@@ -1487,10 +1724,12 @@ function frame() {
   const dt = Math.min(0.05, (t - lastT) / 1000);
   lastT = t;
   renderPreview(t);
-  if (!G.inGame || !G.map) return;
+  if (!G.inGame) { if (!$('menu').hidden) renderMenuBackdrop(t, dt); return; }
+  if (!G.map) return;
   updateLocal(dt);
   interpolatePlayers();
   updateWorld(dt);
+  animateWorld(dt);
   updateFx(dt);
   updateViewmodel(dt);
   updateHud(dt);
@@ -1507,3 +1746,4 @@ if (new URLSearchParams(location.search).has('debug')) window.__spud = { G, me, 
 initMenu();
 initPreview();
 requestAnimationFrame(frame);
+setTimeout(makeIcons, 50); // after the first paint, so the menu appears immediately

@@ -112,20 +112,256 @@ const TEX_BUILDERS = {
     g.fillStyle = '#2f6db8'; g.fillRect(0, 0, s, s);
     for (let x = 0; x < s; x += 12) { g.fillStyle = '#255a9c'; g.fillRect(x, 0, 5, s); }
   },
+  [MAT.BRICK]: (g, s) => {
+    g.fillStyle = '#d8c8b0'; g.fillRect(0, 0, s, s); // mortar
+    const rows = 8, h = s / rows, w = s / 4;
+    for (let r = 0; r < rows; r++) {
+      const off = r % 2 ? w / 2 : 0;
+      for (let x = -w; x < s + w; x += w) {
+        const c = new THREE.Color('#b5523b').offsetHSL((rnd() - 0.5) * 0.03, 0, (rnd() - 0.5) * 0.12);
+        g.fillStyle = '#' + c.getHexString();
+        g.fillRect(x + off + 1.5, r * h + 1.5, w - 3, h - 3);
+      }
+    }
+  },
+  [MAT.COBBLE]: (g, s) => {
+    g.fillStyle = '#8f887d'; g.fillRect(0, 0, s, s);
+    const n = 6, c = s / n;
+    for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) {
+      const col = new THREE.Color('#b3aa9c').offsetHSL(0, 0, (rnd() - 0.5) * 0.1);
+      g.fillStyle = '#' + col.getHexString();
+      g.beginPath();
+      g.roundRect(i * c + 2 + rnd() * 2, j * c + 2 + rnd() * 2, c - 5, c - 5, 6);
+      g.fill();
+    }
+  },
+  [MAT.SAND]: (g, s) => {
+    speckle(g, s, '#e2c28a', ['#d6b57a', '#ecd29e', '#cfa86a', '#f0dcae'], 3500, 2);
+    g.strokeStyle = 'rgba(160,120,60,0.18)'; g.lineWidth = 2;
+    for (let y = 8; y < s; y += 22) { g.beginPath(); g.moveTo(0, y); g.bezierCurveTo(s / 3, y - 6, s * 2 / 3, y + 6, s, y); g.stroke(); }
+  },
+  [MAT.ROCK]: (g, s) => {
+    speckle(g, s, '#b9784e', ['#a8693f', '#c98a5c', '#9d6138', '#d49a6c'], 2500, 3);
+    for (let y = 0; y < s; y += 16) { g.fillStyle = `rgba(90,45,20,${0.12 + rnd() * 0.12})`; g.fillRect(0, y, s, 3 + rnd() * 3); }
+  },
+  [MAT.SNOW]: (g, s) => speckle(g, s, '#eef4fb', ['#dfe9f5', '#ffffff', '#d3e1f0', '#f7fbff'], 3000, 3),
+  [MAT.ICE]: (g, s) => {
+    const gr = g.createLinearGradient(0, 0, s, s);
+    gr.addColorStop(0, '#bfe6f7'); gr.addColorStop(1, '#8cc8e8');
+    g.fillStyle = gr; g.fillRect(0, 0, s, s);
+    g.strokeStyle = 'rgba(255,255,255,0.65)'; g.lineWidth = 1.5;
+    for (let i = 0; i < 9; i++) {
+      let x = rnd() * s, y = rnd() * s;
+      g.beginPath(); g.moveTo(x, y);
+      for (let k = 0; k < 4; k++) { x += (rnd() - 0.5) * 40; y += (rnd() - 0.5) * 40; g.lineTo(x, y); }
+      g.stroke();
+    }
+  },
+  [MAT.CACTUS]: (g, s) => {
+    g.fillStyle = '#4f9a45'; g.fillRect(0, 0, s, s);
+    for (let x = 0; x < s; x += 16) { g.fillStyle = '#3f8237'; g.fillRect(x, 0, 5, s); g.fillStyle = '#f2efd0'; for (let y = 6; y < s; y += 18) g.fillRect(x + 10, y, 2, 2); }
+  },
 };
-const TEX_SCALE = { [MAT.GRASS]: 6, [MAT.CONCRETE]: 4, [MAT.DIRT]: 3 };
+const TEX_SCALE = { [MAT.GRASS]: 6, [MAT.CONCRETE]: 4, [MAT.DIRT]: 3, [MAT.SAND]: 6, [MAT.SNOW]: 6, [MAT.COBBLE]: 1.6, [MAT.ROCK]: 3 };
 
 let matCache = null;
 export function mapMaterials() {
   if (matCache) return matCache;
   matCache = {};
   for (const k of Object.keys(TEX_BUILDERS)) {
-    seed = 1000 + Number(k) * 77;
+    const id = Number(k);
+    seed = 1000 + id * 77;
     const map = canvasTex(128, TEX_BUILDERS[k]);
-    const metal = [MAT.METAL, MAT.CONTAINER_B, MAT.CONTAINER_R].includes(Number(k)) ? 0.3 : 0;
-    matCache[k] = std(0xffffff, 0.9, metal, { map });
+    const metal = [MAT.METAL, MAT.CONTAINER_B, MAT.CONTAINER_R].includes(id) ? 0.3 : 0;
+    const rough = id === MAT.ICE ? 0.18 : id === MAT.METAL ? 0.55 : 0.9;
+    matCache[k] = std(0xffffff, rough, id === MAT.ICE ? 0.1 : metal, { map });
+    matCache[k].userData.keep = true;
   }
   return matCache;
+}
+
+// ---------------------------------------------------------------- sky and scenery
+// Gradient sky dome with a soft sun glow. Not affected by fog.
+export function buildSky(top, horizon, sunDir) {
+  const mat = new THREE.ShaderMaterial({
+    side: THREE.BackSide, depthWrite: false, fog: false,
+    uniforms: {
+      top: { value: new THREE.Color(top) }, horizon: { value: new THREE.Color(horizon) },
+      sunDir: { value: sunDir.clone().normalize() },
+    },
+    vertexShader: 'varying vec3 vDir; void main(){ vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
+    fragmentShader: `uniform vec3 top; uniform vec3 horizon; uniform vec3 sunDir; varying vec3 vDir;
+      void main(){
+        float h = clamp(vDir.y, -0.2, 1.0);
+        vec3 col = mix(horizon, top, pow(max(h, 0.0), 0.55));
+        float s = max(dot(normalize(vDir), sunDir), 0.0);
+        col += vec3(1.0, 0.92, 0.75) * (pow(s, 600.0) * 1.6 + pow(s, 12.0) * 0.18);
+        gl_FragColor = vec4(col, 1.0);
+        #include <colorspace_fragment>
+      }`,
+  });
+  const sky = new THREE.Mesh(new THREE.SphereGeometry(320, 32, 16), mat);
+  sky.renderOrder = -10;
+  return sky;
+}
+
+const sceneryMat = (color, extra = {}) => std(color, 0.9, 0, { flatShading: true, ...extra });
+
+// Puffy low-poly clouds that drift slowly (animate with group.userData.drift).
+export function buildClouds(count = 14) {
+  const group = new THREE.Group();
+  const mat = new THREE.MeshLambertMaterial({ color: 0xffffff, fog: false, flatShading: true, emissive: 0x9aa6b8, emissiveIntensity: 0.35 });
+  const geo = new THREE.IcosahedronGeometry(1, 1);
+  seed = 4242;
+  for (let i = 0; i < count; i++) {
+    const c = new THREE.Group();
+    const n = 3 + Math.floor(rnd() * 4);
+    for (let k = 0; k < n; k++) {
+      const m = new THREE.Mesh(geo, mat);
+      const r = 5 + rnd() * 6;
+      m.scale.set(r * 1.4, r * 0.7, r);
+      m.position.set((k - n / 2) * 7 + rnd() * 3, rnd() * 3, rnd() * 6 - 3);
+      c.add(m);
+    }
+    const a = rnd() * Math.PI * 2, d = 90 + rnd() * 140;
+    c.position.set(Math.cos(a) * d, 70 + rnd() * 40, Math.sin(a) * d);
+    group.add(c);
+  }
+  return group;
+}
+
+function lowTree(g, x, z, s, leaf, trunk) {
+  const t = new THREE.Mesh(new THREE.CylinderGeometry(0.25 * s, 0.35 * s, 2.4 * s, 6), trunk);
+  t.position.set(x, 1.2 * s, z);
+  g.add(t);
+  for (let i = 0; i < 3; i++) {
+    const b = new THREE.Mesh(new THREE.IcosahedronGeometry((1.6 - i * 0.3) * s, 0), leaf);
+    b.position.set(x + (rnd() - 0.5) * s, (2.8 + i * 1.1) * s, z + (rnd() - 0.5) * s);
+    b.rotation.set(rnd() * 3, rnd() * 3, 0);
+    g.add(b);
+  }
+}
+function pine(g, x, z, s, leaf, trunk, snowCap) {
+  const t = new THREE.Mesh(new THREE.CylinderGeometry(0.2 * s, 0.3 * s, 1.4 * s, 6), trunk);
+  t.position.set(x, 0.7 * s, z);
+  g.add(t);
+  for (let i = 0; i < 3; i++) {
+    const c = new THREE.Mesh(new THREE.ConeGeometry((2 - i * 0.5) * s, 2.4 * s, 7), i === 2 && snowCap ? snowCap : leaf);
+    c.position.set(x, (2 + i * 1.5) * s, z);
+    g.add(c);
+  }
+}
+
+// Decorative scenery outside the arena walls, plus a ground plane and a mountain ring.
+export function buildScenery(map) {
+  const g = new THREE.Group();
+  const size = map.size || 40;
+  seed = 777 + size;
+  const T = {
+    farm:    { ground: 0x6aa84f, mount: 0x7d9c6b, peak: 0x9cb58c },
+    factory: { ground: 0x8c8780, mount: 0x8f8a86, peak: 0xa59f99 },
+    town:    { ground: 0x73ad55, mount: 0x7f9fb0, peak: 0xa8c1cf },
+    canyon:  { ground: 0xdcb57c, mount: 0xc07a4c, peak: 0xd89a68 },
+    snow:    { ground: 0xeaf2fa, mount: 0xc9d9ea, peak: 0xffffff },
+  }[map.theme] || { ground: 0x6aa84f, mount: 0x7d9c6b, peak: 0x9cb58c };
+
+  const ground = new THREE.Mesh(new THREE.CircleGeometry(340, 48), std(T.ground, 1));
+  ground.rotation.x = -Math.PI / 2;
+  ground.position.y = -0.05;
+  ground.receiveShadow = true;
+  g.add(ground);
+
+  // distant mountain ring
+  const mMat = sceneryMat(T.mount), pMat = sceneryMat(T.peak);
+  for (let i = 0; i < 26; i++) {
+    const a = (i / 26) * Math.PI * 2 + rnd() * 0.15;
+    const d = 170 + rnd() * 60, h = 30 + rnd() * 45, r = 28 + rnd() * 26;
+    const flat = map.theme === 'canyon';
+    const m = new THREE.Mesh(flat ? new THREE.CylinderGeometry(r * 0.7, r, h * 0.6, 7) : new THREE.ConeGeometry(r, h, 6), mMat);
+    m.position.set(Math.cos(a) * d, (flat ? h * 0.3 : h / 2) - 1, Math.sin(a) * d);
+    m.rotation.y = rnd() * 3;
+    g.add(m);
+    if (!flat && h > 50) {
+      const cap = new THREE.Mesh(new THREE.ConeGeometry(r * 0.32, h * 0.32, 6), pMat);
+      cap.position.set(m.position.x, h - 1 - h * 0.16, m.position.z);
+      cap.rotation.y = m.rotation.y;
+      g.add(cap);
+    }
+  }
+
+  // themed props in a ring just outside the walls
+  const ring = (n, min, max, fn) => {
+    for (let i = 0; i < n; i++) {
+      const a = rnd() * Math.PI * 2, d = size + min + rnd() * (max - min);
+      fn(Math.cos(a) * d, Math.sin(a) * d, a);
+    }
+  };
+  const trunk = sceneryMat(0x6b4426);
+  switch (map.theme) {
+    case 'farm': case 'town': {
+      const leaves = [sceneryMat(0x4f9a3a), sceneryMat(0x5fae44), sceneryMat(0x3f8a34)];
+      ring(map.theme === 'farm' ? 70 : 45, 6, 60, (x, z) => lowTree(g, x, z, 1.4 + rnd() * 1.2, leaves[Math.floor(rnd() * 3)], trunk));
+      if (map.theme === 'town') {
+        const walls = [sceneryMat(0xe9dcc4), sceneryMat(0xd6c2a0), sceneryMat(0xc9d6e0)];
+        const roof = sceneryMat(0xa63a2c);
+        ring(22, 8, 40, (x, z, a) => {
+          const w = 6 + rnd() * 4, h = 4 + rnd() * 5;
+          const b = new THREE.Mesh(new THREE.BoxGeometry(w, h, w * 0.8), walls[Math.floor(rnd() * 3)]);
+          b.position.set(x, h / 2, z); b.rotation.y = -a;
+          const r = new THREE.Mesh(new THREE.ConeGeometry(w * 0.78, 3, 4), roof);
+          r.position.set(x, h + 1.5, z); r.rotation.y = -a + Math.PI / 4;
+          g.add(b, r);
+        });
+      } else {
+        const hay = sceneryMat(0xe0c05a);
+        ring(14, 6, 30, (x, z) => { const h = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1.6, 10), hay); h.rotation.z = Math.PI / 2; h.position.set(x, 1, z); g.add(h); });
+      }
+      break;
+    }
+    case 'factory': {
+      const grey = [sceneryMat(0x8b8f96), sceneryMat(0x6f747c), sceneryMat(0xa3a19c)];
+      const red = sceneryMat(0xb8432f), white = sceneryMat(0xeeeeee);
+      ring(18, 8, 45, (x, z, a) => {
+        const w = 8 + rnd() * 10, h = 8 + rnd() * 14;
+        const b = new THREE.Mesh(new THREE.BoxGeometry(w, h, w * 0.7), grey[Math.floor(rnd() * 3)]);
+        b.position.set(x, h / 2, z); b.rotation.y = -a; g.add(b);
+      });
+      ring(8, 12, 40, (x, z) => {
+        const h = 22 + rnd() * 16;
+        for (let k = 0; k < 4; k++) {
+          const c = new THREE.Mesh(new THREE.CylinderGeometry(1.4, 1.6, h / 4, 10), k % 2 ? white : red);
+          c.position.set(x, h / 8 + k * h / 4, z); g.add(c);
+        }
+      });
+      ring(10, 6, 25, (x, z) => { const t = new THREE.Mesh(new THREE.CylinderGeometry(3, 3, 6, 14), grey[2]); t.position.set(x, 3, z); g.add(t); });
+      break;
+    }
+    case 'canyon': {
+      const rock = [sceneryMat(0xb9784e), sceneryMat(0xa8693f), sceneryMat(0xc98a5c)];
+      const cactus = sceneryMat(0x4f9a45);
+      ring(26, 6, 50, (x, z) => {
+        const h = 6 + rnd() * 18, r = 4 + rnd() * 8;
+        const m = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.8, r, h, 6), rock[Math.floor(rnd() * 3)]);
+        m.position.set(x, h / 2, z); m.rotation.y = rnd() * 3; g.add(m);
+      });
+      ring(30, 4, 40, (x, z) => {
+        const h = 2.5 + rnd() * 2;
+        const c = new THREE.Mesh(new THREE.CylinderGeometry(0.4, 0.45, h, 6), cactus);
+        c.position.set(x, h / 2, z); g.add(c);
+        const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.28, 1.2, 6), cactus);
+        arm.position.set(x + 0.6, h * 0.6, z); g.add(arm);
+      });
+      break;
+    }
+    case 'snow': {
+      const leaf = sceneryMat(0x2f6b47), cap = sceneryMat(0xf4f8fc);
+      ring(80, 5, 60, (x, z) => pine(g, x, z, 1.3 + rnd() * 1.3, leaf, trunk, cap));
+      const ice = sceneryMat(0xbfe6f7);
+      ring(12, 6, 30, (x, z) => { const m = new THREE.Mesh(new THREE.IcosahedronGeometry(2 + rnd() * 2, 0), ice); m.position.set(x, 1, z); g.add(m); });
+      break;
+    }
+  }
+  return g;
 }
 
 // Box geometry whose UVs tile with world size.
@@ -199,7 +435,11 @@ function lumpyGeometry(variant = 0) {
 const texCache = new Map();
 export function potatoMaterial(colorIdx) {
   const hex = (COLORS[colorIdx] || COLORS[0]).hex;
-  if (!texCache.has(hex)) texCache.set(hex, std(0xffffff, 0.85, 0, { map: potatoTexture(hex) }));
+  if (!texCache.has(hex)) {
+    const m = std(0xffffff, 0.85, 0, { map: potatoTexture(hex) });
+    m.userData.keep = true; // shared by every potato of this colour
+    texCache.set(hex, m);
+  }
   return texCache.get(hex);
 }
 
