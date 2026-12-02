@@ -18,19 +18,29 @@
   <div id="menu">
     <header class="menu-top">
       <h1 class="logo">SPUD<span>STRIKE</span></h1>
-      <p class="tagline">The multiplayer potato shooter</p>
+      <p class="tagline">Potatoes, veggies and fruits. Pick your produce and get mashing.</p>
       <button id="btnHelp" class="btn ghost" type="button">How to play</button>
     </header>
 
     <div class="menu-grid">
       <!-- your potato -->
       <section class="panel panel-spud">
-        <h2>Your Spud</h2>
+        <h2>Your Fighter <span id="charName" class="char-name"></span></h2>
         <canvas id="preview" width="300" height="260"></canvas>
         <label class="label" for="name">Name</label>
         <input id="name" maxlength="16" placeholder="Enter a name" autocomplete="off">
-        <div class="label">Variety</div>
-        <div id="colors" class="swatches"></div>
+        <div class="label-row">
+          <div class="label">Character</div>
+          <div class="char-tabs" role="tablist">
+            <button class="chip char-tab" data-group="veg" type="button">🥕 Veggies</button>
+            <button class="chip char-tab" data-group="fruit" type="button">🍎 Fruits</button>
+          </div>
+        </div>
+        <div id="chars" class="char-grid"></div>
+        <div id="varietyRow">
+          <div class="label">Variety</div>
+          <div id="colors" class="swatches"></div>
+        </div>
         <div class="label">Hat</div>
         <div id="hats" class="chips"></div>
       </section>

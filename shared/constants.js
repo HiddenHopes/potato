@@ -96,6 +96,47 @@ export const COLORS = [
 
 export const HATS = ['none', 'tophat', 'chef', 'cap', 'crown', 'beanie', 'party', 'cowboy'];
 
+// Playable produce. Every character uses the same hitbox, so the choice is purely cosmetic.
+// `colors` are the variety swatches offered for that character (the colour index picks one).
+const c = (name, hex) => ({ name, hex });
+export const CHARACTERS = [
+  // vegetables
+  { id: 'potato', name: 'Potato', group: 'veg', colors: COLORS },
+  { id: 'tomato', name: 'Tomato', group: 'veg', colors: [c('Red', '#e2412f'), c('Golden', '#f2a531'), c('Green', '#8fbf3a')] },
+  { id: 'onion', name: 'Onion', group: 'veg', colors: [c('Red', '#9b3b6e'), c('Yellow', '#d9a54a'), c('White', '#efe6d2')] },
+  { id: 'carrot', name: 'Carrot', group: 'veg', colors: [c('Orange', '#f07c1c'), c('Purple', '#7a3b8f'), c('Yellow', '#f2c230')] },
+  { id: 'cucumber', name: 'Cucumber', group: 'veg', colors: [c('Green', '#3f8a35'), c('Pale', '#86b85a')] },
+  { id: 'eggplant', name: 'Eggplant', group: 'veg', colors: [c('Purple', '#5a2d6e'), c('Lilac', '#a77cc2'), c('White', '#ece4f2')] },
+  { id: 'okra', name: 'Okra', group: 'veg', colors: [c('Green', '#5f9e45'), c('Red', '#a83a3a')] },
+  { id: 'spinach', name: 'Spinach', group: 'veg', colors: [c('Green', '#3a8a35'), c('Baby', '#6fbf4f')] },
+  { id: 'cabbage', name: 'Cabbage', group: 'veg', colors: [c('Green', '#8cc46a'), c('Red', '#8a3f8f')] },
+  { id: 'cauliflower', name: 'Cauliflower', group: 'veg', colors: [c('White', '#f3ecd9'), c('Orange', '#f2b35a'), c('Purple', '#9b5fb5')] },
+  { id: 'broccoli', name: 'Broccoli', group: 'veg', colors: [c('Green', '#3f8a3a'), c('Romanesco', '#9ccf5a')] },
+  { id: 'pepper', name: 'Bell Pepper', group: 'veg', colors: [c('Red', '#e0352b'), c('Yellow', '#f6c624'), c('Green', '#3f9a3a'), c('Orange', '#f28a1c')] },
+  { id: 'pumpkin', name: 'Pumpkin', group: 'veg', colors: [c('Orange', '#f0861d'), c('White', '#efe8d8'), c('Green', '#5f8f4a')] },
+  { id: 'radish', name: 'Radish', group: 'veg', colors: [c('Red', '#d9375a'), c('Purple', '#8a3f8f'), c('White', '#f2f0ea')] },
+  // fruits
+  { id: 'apple', name: 'Apple', group: 'fruit', colors: [c('Red', '#d8322e'), c('Green', '#8cc63f'), c('Yellow', '#f2d14a')] },
+  { id: 'banana', name: 'Banana', group: 'fruit', colors: [c('Yellow', '#f7d64a'), c('Green', '#b5d14a'), c('Red', '#b8433a')] },
+  { id: 'mango', name: 'Mango', group: 'fruit', colors: [c('Golden', '#f5b02e'), c('Red', '#e9603a'), c('Green', '#8fbf3a')] },
+  { id: 'orange', name: 'Orange', group: 'fruit', colors: [c('Orange', '#f58a1f'), c('Blood', '#d9462f')] },
+  { id: 'grapes', name: 'Grapes', group: 'fruit', colors: [c('Purple', '#6a3a8a'), c('Green', '#a8c94a'), c('Red', '#a8344a')] },
+  { id: 'watermelon', name: 'Watermelon', group: 'fruit', colors: [c('Green', '#3f8f3a'), c('Dark', '#2a5f2a')] },
+  { id: 'pineapple', name: 'Pineapple', group: 'fruit', colors: [c('Golden', '#e0a73a'), c('Green', '#9aa83a')] },
+  { id: 'papaya', name: 'Papaya', group: 'fruit', colors: [c('Orange', '#f29a2e'), c('Green', '#7fae3a')] },
+  { id: 'guava', name: 'Guava', group: 'fruit', colors: [c('Green', '#a8cf6a'), c('Yellow', '#e4d96a')] },
+  { id: 'pomegranate', name: 'Pomegranate', group: 'fruit', colors: [c('Red', '#b8202f'), c('Pink', '#d9586a')] },
+  { id: 'strawberry', name: 'Strawberry', group: 'fruit', colors: [c('Red', '#e0283a'), c('White', '#f2e4e0')] },
+  { id: 'jackfruit', name: 'Jackfruit', group: 'fruit', colors: [c('Green', '#9ab64a'), c('Yellow', '#d6c14a')] },
+  { id: 'lychee', name: 'Lychee', group: 'fruit', colors: [c('Pink', '#e2566a'), c('Red', '#b8303f')] },
+  { id: 'coconut', name: 'Coconut', group: 'fruit', colors: [c('Brown', '#7a4a2a'), c('Green', '#6f9a3a')] },
+  { id: 'lemon', name: 'Lemon', group: 'fruit', colors: [c('Yellow', '#f7e04a')] },
+  { id: 'lime', name: 'Lime', group: 'fruit', colors: [c('Green', '#8cc63f')] },
+];
+export const CHARACTER_IDS = CHARACTERS.map(ch => ch.id);
+export const charDef = id => CHARACTERS.find(ch => ch.id === id) || CHARACTERS[0];
+export const charColor = (id, idx) => { const cs = charDef(id).colors; return (cs[idx] || cs[0]).hex; };
+
 export const PICKUP_RESPAWN = 15; // seconds
 
 export function falloff(w, dist) {

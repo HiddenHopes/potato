@@ -1,6 +1,6 @@
 # Spud Strike 🥔
 
-A browser-based multiplayer first-person shooter where you play as an armed potato.
+A browser-based multiplayer first-person shooter where you play as an armed potato, or any of 29 other vegetables and fruits.
 Built with Node.js (WebSocket game server) and Three.js (browser client). All art and sound are generated in code, so there are no image or audio files.
 
 - **Repository:** https://github.com/HiddenHopes/potato
@@ -138,7 +138,11 @@ How it works:
 - **Hot Potato grenades**, melee, headshots, damage falloff, aim-down-sights, recoil and spread
 - **Kill streaks**: 3 kills Crispy Skin (+50 shield), 5 kills Hot Fries (rapid fire), 8 kills Golden Spud (heal, shield, speed)
 - **Ammo and grenade pickups**, health regeneration, spawn protection (2.5 s), rocket and grenade knockback, 5 s respawn timer
-- **Potato customisation**: 6 varieties (colours) and 8 hats, with a live 3D preview on the menu
+- **30 playable characters**, picked on the menu under *Veggies* and *Fruits*, with a live 3D preview:
+  - Veggies: Potato, Tomato, Onion, Carrot, Cucumber, Eggplant, Okra, Spinach, Cabbage, Cauliflower, Broccoli, Bell Pepper, Pumpkin, Radish
+  - Fruits: Apple, Banana, Mango, Orange, Grapes, Watermelon, Pineapple, Papaya, Guava, Pomegranate, Strawberry, Jackfruit, Lychee, Coconut, Lemon, Lime
+  - Most characters have colour varieties (for example red, yellow, green and orange bell peppers). Plus 8 hats; a hat replaces leafy tops and stems.
+  - Every character is scaled to the same size and uses the same hitbox, so the choice is cosmetic and fair.
 - **5 maps**, chosen on the menu:
   - Spud Farm: open fields, barns and watchtowers
   - Fry Factory: catwalks, vats and containers
@@ -280,6 +284,12 @@ Not yet confirmed:
    - HUD: player list, weapon icon, gun icons in the kill feed.
    - Esc now always opens the menu, and **Leave game** is on the Esc menu, click-to-play, death and end-of-round screens.
    - Server: rooms remember a chosen map (`map` in `join`), and `GET /api/room/<name>` returns who is in a room.
+7. **Vegetables and fruits:**
+   - 29 new playable characters alongside the potato (`CHARACTERS` in [shared/constants.js](shared/constants.js), models in `buildCharacter` in [public/js/models.js](public/js/models.js)).
+   - Each one has its own shape, generated skin texture (stripes, seeds, dimples, scales and so on) and colour varieties. The face is placed automatically on the front of each body.
+   - Character picker with rendered icons, and the `char` field in `join` and player info.
+   - Bots pick random characters. Team players show a coloured ring at their feet.
+   - Also fixed scenery props that could appear inside the corners of square arenas.
 
 ---
 

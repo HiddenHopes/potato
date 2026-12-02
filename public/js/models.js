@@ -1,6 +1,6 @@
 // Procedural models and textures: potatoes, hats, guns and map materials.
 import * as THREE from 'three';
-import { COLORS, TEAMS } from '/shared/constants.js';
+import { COLORS, TEAMS, charColor } from '/shared/constants.js';
 import { MAT } from '/shared/maps.js';
 
 const std = (color, rough = 0.8, metal = 0, extra = {}) =>
@@ -293,7 +293,11 @@ export function buildScenery(map) {
   const ring = (n, min, max, fn) => {
     for (let i = 0; i < n; i++) {
       const a = rnd() * Math.PI * 2, d = size + min + rnd() * (max - min);
-      fn(Math.cos(a) * d, Math.sin(a) * d, a);
+      let x = Math.cos(a) * d, z = Math.sin(a) * d;
+      // the arena is square, so push anything near a corner back outside the walls
+      const edge = Math.max(Math.abs(x), Math.abs(z));
+      if (edge < size + min) { const f = (size + min) / edge; x *= f; z *= f; }
+      fn(x, z, a);
     }
   };
   const trunk = sceneryMat(0x6b4426);
@@ -505,53 +509,590 @@ export function buildHat(kind) {
   return g;
 }
 
-// Builds a potato character. Forward is -Z.
-export function buildPotato({ color = 0, hat = 'none', team = -1, variant = 0 } = {}) {
-  const root = new THREE.Group();
-  const body = new THREE.Mesh(lumpyGeometry(variant % 4), potatoMaterial(color));
-  body.scale.set(0.95, 1.36, 0.88);
-  body.position.y = 0.75;
-  body.castShadow = true;
-  body.receiveShadow = true;
-  root.add(body);
+// ---------------------------------------------------------------- produce characters
+// Every character is built in rough units, then scaled to the standard player size
+// (about 1.45m tall, 1.1m wide), so all of them match the same hitbox.
 
-  const white = std(0xffffff, 0.3);
-  const black = std(0x111111, 0.3);
+const skinCache = new Map();
+// Cached skin material. style: potato, gloss, speckle, lines, stripes, rings, seeds,
+// dimple, diamond, fiber, bumps, veins, mottled, or "grad:<hex>:top|bottom".
+function skinMat(hex, style = 'speckle', rough = 0.6) {
+  const key = `${hex}|${style}|${rough}`;
+  if (skinCache.has(key)) return skinCache.get(key);
+  const [kind, c2, where] = style.split(':');
+  seed = (parseInt(hex.slice(1), 16) % 9973) + kind.length * 31 + 5;
+  const base = new THREE.Color(hex);
+  const tone = (d, ds = 0) => '#' + base.clone().offsetHSL(0, ds, d).getHexString();
+  const map = canvasTex(256, (g, s) => {
+    g.fillStyle = hex; g.fillRect(0, 0, s, s);
+    const dots = (n, size, spread, darkOnly = false) => {
+      for (let i = 0; i < n; i++) {
+        g.fillStyle = tone(darkOnly ? -rnd() * spread : (rnd() - 0.5) * spread);
+        g.fillRect(rnd() * s, rnd() * s, size, size);
+      }
+    };
+    switch (kind) {
+      case 'potato':
+        dots(1600, 2, 0.12);
+        for (let i = 0; i < 26; i++) {
+          g.fillStyle = tone(-0.18 - rnd() * 0.1, -0.05);
+          g.beginPath(); g.ellipse(rnd() * s, rnd() * s, 2 + rnd() * 5, 1.5 + rnd() * 3, rnd() * 3, 0, 7); g.fill();
+        }
+        break;
+      case 'gloss': dots(500, 2, 0.06); break;
+      case 'lines':
+        dots(800, 2, 0.08);
+        for (let x = 0; x < s; x += s / 18) { g.fillStyle = tone(0.07); g.fillRect(x + rnd() * 4, 0, 2, s); }
+        break;
+      case 'stripes':
+        // light rind with darker wavy stripes in the variety colour
+        g.fillStyle = tone(0.2, -0.1); g.fillRect(0, 0, s, s);
+        dots(900, 2, 0.08);
+        g.strokeStyle = hex; g.lineWidth = 15;
+        for (let i = 0; i < 9; i++) {
+          const x0 = (i + 0.5) * s / 9;
+          g.beginPath();
+          for (let y = -4; y <= s + 4; y += 8) { const x = x0 + Math.sin(y * 0.09 + i * 2) * 5; y < 0 ? g.moveTo(x, y) : g.lineTo(x, y); }
+          g.stroke();
+        }
+        break;
+      case 'rings':
+        dots(700, 2, 0.08);
+        for (let y = 6; y < s; y += 14 + rnd() * 10) { g.fillStyle = tone(-0.12); g.fillRect(rnd() * s * 0.4, y, s * (0.3 + rnd() * 0.5), 2); }
+        break;
+      case 'seeds':
+        dots(500, 2, 0.06);
+        for (let r = 0; r < 12; r++) for (let k = 0; k < 10; k++) {
+          const x = (k + (r % 2) * 0.5) * s / 10, y = (r + 0.5) * s / 12;
+          g.fillStyle = tone(-0.15); g.beginPath(); g.ellipse(x, y + 1, 4, 5, 0, 0, 7); g.fill();
+          g.fillStyle = '#f3d36a'; g.beginPath(); g.ellipse(x, y, 2.2, 3.2, 0, 0, 7); g.fill();
+        }
+        break;
+      case 'dimple': dots(3200, 1.6, 0.12, true); break;
+      case 'diamond': {
+        dots(600, 2, 0.1);
+        const st = s / 8;
+        g.strokeStyle = '#6b4a1e'; g.lineWidth = 3;
+        for (let i = -8; i < 16; i++) {
+          g.beginPath(); g.moveTo(i * st, 0); g.lineTo(i * st + s, s); g.stroke();
+          g.beginPath(); g.moveTo(i * st, s); g.lineTo(i * st + s, 0); g.stroke();
+        }
+        for (let r = 0; r < 8; r++) for (let k = 0; k < 8; k++) {
+          g.fillStyle = tone(-0.2); g.beginPath(); g.arc((k + 0.5) * st, (r + 0.5) * st, 3, 0, 7); g.fill();
+        }
+        break;
+      }
+      case 'fiber':
+        for (let i = 0; i < 1800; i++) {
+          g.strokeStyle = tone((rnd() - 0.5) * 0.25); g.lineWidth = 1 + rnd();
+          const x = rnd() * s, y = rnd() * s, a = rnd() * Math.PI;
+          g.beginPath(); g.moveTo(x, y); g.lineTo(x + Math.cos(a) * 10, y + Math.sin(a) * 10); g.stroke();
+        }
+        break;
+      case 'bumps':
+        for (let r = 0; r < 16; r++) for (let k = 0; k < 16; k++) {
+          const x = (k + (r % 2) * 0.5) * s / 16, y = (r + 0.5) * s / 16;
+          g.fillStyle = tone(-0.12); g.beginPath(); g.arc(x, y + 1, 7, 0, 7); g.fill();
+          g.fillStyle = tone(0.06); g.beginPath(); g.arc(x - 1, y - 1, 5, 0, 7); g.fill();
+        }
+        break;
+      case 'veins':
+        dots(700, 2, 0.08);
+        g.strokeStyle = tone(0.12); g.lineWidth = 3;
+        for (let x = s / 8; x < s; x += s / 4) {
+          g.beginPath(); g.moveTo(x, 0); g.lineTo(x, s); g.stroke();
+          for (let y = 10; y < s; y += 26) {
+            g.lineWidth = 1.5;
+            g.beginPath(); g.moveTo(x, y); g.lineTo(x - 22, y - 16); g.moveTo(x, y); g.lineTo(x + 22, y - 16); g.stroke();
+          }
+          g.lineWidth = 3;
+        }
+        break;
+      case 'mottled':
+        for (let i = 0; i < 60; i++) {
+          g.fillStyle = tone((rnd() - 0.5) * 0.2); g.globalAlpha = 0.35;
+          g.beginPath(); g.arc(rnd() * s, rnd() * s, 8 + rnd() * 22, 0, 7); g.fill();
+        }
+        g.globalAlpha = 1; dots(500, 2, 0.08);
+        break;
+      case 'grad': {
+        const gr = g.createLinearGradient(0, where === 'top' ? 0 : s, 0, where === 'top' ? s * 0.55 : s * 0.45);
+        gr.addColorStop(0, c2); gr.addColorStop(1, hex);
+        g.fillStyle = gr; g.fillRect(0, 0, s, s);
+        dots(900, 2, 0.08);
+        break;
+      }
+      default: dots(1400, 2, 0.12);
+    }
+  }, false);
+  const m = std(0xffffff, rough, 0, { map });
+  m.userData.keep = true;
+  skinCache.set(key, m);
+  return m;
+}
+
+const leafCache = new Map();
+const leafMat = hex => {
+  if (!leafCache.has(hex)) { const m = std(hex, 0.75, 0, { side: THREE.DoubleSide }); m.userData.keep = true; leafCache.set(hex, m); }
+  return leafCache.get(hex);
+};
+const LEAF = '#4f9a3a', DARK_LEAF = '#2f6f2a', STEM = '#6b4a26';
+
+const V2 = THREE.Vector2;
+const lathe = (pts, segs = 32) => new THREE.LatheGeometry(pts.map(([r, y]) => new V2(Math.max(0.0005, r), y)), segs);
+// lathe from a radius function r(t), t = 0 (bottom) .. 1 (top)
+const latheFn = (h, rFn, n = 28, segs = 32) => {
+  const pts = [];
+  for (let i = 0; i <= n; i++) { const t = i / n; pts.push([rFn(t), t * h]); }
+  return lathe(pts, segs);
+};
+function displace(geo, fn) {
+  const p = geo.attributes.position, v = new THREE.Vector3();
+  for (let i = 0; i < p.count; i++) { v.fromBufferAttribute(p, i); fn(v); p.setXYZ(i, v.x, v.y, v.z); }
+  geo.computeVertexNormals();
+  return geo;
+}
+function part(g, geo, mat, x = 0, y = 0, z = 0) {
+  const m = new THREE.Mesh(geo, mat);
+  m.position.set(x, y, z);
+  m.castShadow = true;
+  m.receiveShadow = true;
+  g.add(m);
+  return m;
+}
+const crown = m => { m.userData.crown = true; return m; }; // hidden when a hat is worn, ignored when sizing
+
+// Flat leaves fanned around the top (tomato, strawberry and eggplant caps)
+function calyx(g, y, n, len, mat, droop = 0.35) {
+  const geo = new THREE.SphereGeometry(1, 10, 6);
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * Math.PI * 2;
+    const leaf = crown(part(g, geo, mat, Math.cos(a) * len * 0.45, y, Math.sin(a) * len * 0.45));
+    leaf.scale.set(len * 0.5, 0.025, len * 0.15);
+    leaf.rotation.set(0, -a, -droop);
+  }
+}
+// Leaves or spikes sprouting upwards and outwards (carrot tops, pineapple crown, onion sprouts)
+function fronds(g, y, n, len, mat, spread = 0.45, r = 0.06, twist = 0) {
+  const geo = new THREE.ConeGeometry(r, len, 5);
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * Math.PI * 2 + twist;
+    const pivot = crown(new THREE.Group());
+    pivot.position.set(0, y, 0);
+    pivot.rotation.y = -a;
+    const tilt = new THREE.Group();
+    tilt.rotation.z = -spread;
+    const f = part(tilt, geo, mat, 0, len / 2, 0);
+    f.userData.crown = true;
+    pivot.add(tilt);
+    g.add(pivot);
+  }
+}
+const stem = (g, y, h = 0.2, r = 0.045, color = STEM, tilt = 0.15) => {
+  const m = crown(part(g, new THREE.CylinderGeometry(r * 0.8, r, h, 6), leafMat(color), 0, y + h / 2 - 0.03, 0));
+  m.rotation.z = tilt;
+  return m;
+};
+const ang = v => Math.atan2(v.z, v.x);
+const shade = (hex, dl) => '#' + new THREE.Color(hex).offsetHSL(0, 0, dl).getHexString();
+
+// Each builder adds meshes to g and returns the mesh (or group) the face goes on.
+// face: where the eyes and mouth sit, as fractions of the core's height.
+const BUILDERS = {
+  potato(g, hex, variant) {
+    const core = part(g, lumpyGeometry(variant % 4), skinMat(hex, 'potato', 0.85), 0, 0.75, 0);
+    core.scale.set(0.95, 1.36, 0.88);
+    return { core };
+  },
+  tomato(g, hex) {
+    const geo = displace(new THREE.SphereGeometry(0.58, 36, 26), v => {
+      const k = 1 + 0.04 * Math.cos(6 * ang(v));
+      v.x *= k; v.z *= k;
+      if (v.y > 0) v.y *= 0.9;
+    });
+    const core = part(g, geo, skinMat(hex, 'gloss', 0.3), 0, 0.62, 0);
+    core.scale.y = 1.15;
+    calyx(g, 1.2, 6, 0.55, leafMat(LEAF), 0.3);
+    stem(g, 1.2, 0.16, 0.04, LEAF);
+    return { core };
+  },
+  onion(g, hex) {
+    const geo = latheFn(1.38, t => 0.58 * Math.pow(Math.sin(Math.PI * t), 0.7) * (1 - 0.6 * t * t));
+    const core = part(g, geo, skinMat(hex, 'lines', 0.45), 0, 0.02, 0);
+    fronds(g, 1.33, 3, 0.4, leafMat(LEAF), 0.25, 0.035);
+    for (let i = 0; i < 5; i++) {
+      const r = part(g, new THREE.CylinderGeometry(0.008, 0.012, 0.14, 4), leafMat('#d9c9a0'), Math.cos(i) * 0.04, 0.0, Math.sin(i) * 0.04);
+      r.rotation.z = (i - 2) * 0.3;
+    }
+    return { core, face: { eye: 0.55, mouth: 0.38 } };
+  },
+  carrot(g, hex) {
+    const geo = lathe([[0.015, 0], [0.11, 0.2], [0.23, 0.5], [0.33, 0.85], [0.4, 1.1], [0.41, 1.24], [0.3, 1.33], [0.001, 1.36]]);
+    const core = part(g, geo, skinMat(hex, 'rings', 0.6), 0, 0, 0);
+    fronds(g, 1.3, 6, 0.6, leafMat(LEAF), 0.5, 0.05);
+    fronds(g, 1.3, 3, 0.5, leafMat('#6fbf4f'), 0.15, 0.04, 0.5);
+    return { core, face: { eye: 0.76, mouth: 0.6 } };
+  },
+  cucumber(g, hex) {
+    const geo = displace(new THREE.CapsuleGeometry(0.34, 0.8, 10, 24), v => { v.x += 0.07 * v.y * v.y; });
+    const core = part(g, geo, skinMat(hex, 'lines', 0.5), 0, 0.74, 0);
+    stem(g, 1.45, 0.08, 0.05, '#6b8a3a', 0);
+    return { core };
+  },
+  eggplant(g, hex) {
+    const geo = latheFn(1.32, t => 0.54 * Math.pow(Math.sin(Math.PI * Math.min(1, t * 0.92 + 0.04)), 0.75) * (1 - 0.5 * t));
+    const core = part(g, geo, skinMat(hex, 'gloss', 0.28), 0, 0, 0);
+    calyx(g, 1.2, 5, 0.42, leafMat(DARK_LEAF), 0.95);
+    stem(g, 1.25, 0.28, 0.06, '#4f7a35', 0.2);
+    return { core, face: { eye: 0.55, mouth: 0.38 } };
+  },
+  okra(g, hex) {
+    const geo = displace(latheFn(1.34, t => (t < 0.86 ? 0.42 * Math.pow(t / 0.86, 0.6) : 0.42 * (1 - ((t - 0.86) / 0.14) * 0.45)), 28, 40),
+      v => { const k = 1 + 0.13 * Math.cos(5 * ang(v)); v.x *= k; v.z *= k; });
+    const core = part(g, geo, skinMat(hex, 'lines', 0.6), 0, 0, 0);
+    part(g, new THREE.CylinderGeometry(0.24, 0.26, 0.1, 10), leafMat('#4f7a35'), 0, 1.36, 0);
+    stem(g, 1.4, 0.22, 0.05, '#4f7a35', 0.3);
+    return { core, face: { eye: 0.72, mouth: 0.56 } };
+  },
+  spinach(g, hex) {
+    const geo = new THREE.SphereGeometry(1, 28, 18);
+    const back = skinMat(shade(hex, -0.07), 'veins', 0.65);
+    const core = part(g, geo, skinMat(hex, 'veins', 0.6), 0, 0.8, -0.05);
+    core.scale.set(0.52, 0.72, 0.17);
+    core.rotation.x = 0.12;
+    for (const s of [-1, 1]) {
+      const l = part(g, geo, back, s * 0.32, 0.78, 0.12);
+      l.userData.noFit = true; // side leaves don't count towards the body size
+      l.scale.set(0.42, 0.64, 0.12);
+      l.rotation.set(0.1, s * 0.6, s * -0.35);
+    }
+    for (const x of [-0.06, 0, 0.06]) part(g, new THREE.CylinderGeometry(0.03, 0.035, 0.24, 5), leafMat('#8cc46a'), x, 0.12, 0.02);
+    return { core };
+  },
+  cabbage(g, hex) {
+    const geo = displace(new THREE.SphereGeometry(0.56, 32, 24), v => { const k = 1 + 0.025 * Math.sin(v.x * 9) * Math.sin(v.y * 7); v.multiplyScalar(k); });
+    const core = part(g, geo, skinMat(hex, 'veins', 0.7), 0, 0.66, 0);
+    core.scale.y = 1.08;
+    const outer = skinMat(shade(hex, 0.08), 'veins', 0.7);
+    outer.side = THREE.DoubleSide;
+    for (const phi of [0, Math.PI / 2, Math.PI]) {
+      const shell = part(g, new THREE.SphereGeometry(0.63, 20, 14, phi - 0.85, 1.7, 1.0, 1.5), outer, 0, 0.66, 0);
+      shell.scale.y = 1.05;
+    }
+    return { core };
+  },
+  cauliflower(g, hex) {
+    const geo = displace(new THREE.SphereGeometry(0.55, 44, 32), v => {
+      const k = 1 + 0.06 * Math.abs(Math.sin(v.x * 16) * Math.sin(v.y * 16) * Math.sin(v.z * 16));
+      v.multiplyScalar(k);
+    });
+    const core = part(g, geo, skinMat(hex, 'bumps', 0.85), 0, 0.92, 0);
+    core.scale.y = 0.88;
+    part(g, new THREE.CylinderGeometry(0.22, 0.26, 0.5, 10), leafMat('#b9d68a'), 0, 0.25, 0);
+    const leaf = new THREE.SphereGeometry(1, 12, 8);
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * Math.PI * 2 + 0.5;
+      if (Math.abs(Math.sin(a) + 1) < 0.35) continue; // keep the face clear
+      const l = part(g, leaf, leafMat('#4f8f3a'), Math.cos(a) * 0.42, 0.5, Math.sin(a) * 0.42);
+      l.scale.set(0.12, 0.42, 0.26);
+      l.rotation.set(0, -a, 0);
+      l.rotateZ(-0.5);
+    }
+    return { core, face: { eye: 0.62, mouth: 0.38 } };
+  },
+  broccoli(g, hex) {
+    part(g, new THREE.CylinderGeometry(0.22, 0.28, 0.8, 10), leafMat('#9cc26a'), 0, 0.4, 0);
+    const head = new THREE.Group();
+    g.add(head);
+    const fl = new THREE.IcosahedronGeometry(1, 2);
+    displace(fl, v => v.multiplyScalar(1 + 0.08 * Math.sin(v.x * 9) * Math.sin(v.y * 9) * Math.sin(v.z * 9)));
+    const mat = skinMat(hex, 'bumps', 0.9);
+    const spots = [[0, 1.12, 0, 0.36], [0.3, 1.0, 0.1, 0.28], [-0.3, 1.0, 0.1, 0.28], [0.18, 1.02, -0.26, 0.28], [-0.18, 1.02, -0.26, 0.28],
+      [0, 0.92, -0.32, 0.26], [0.32, 0.86, -0.12, 0.22], [-0.32, 0.86, -0.12, 0.22], [0, 0.9, 0.3, 0.26], [0.14, 1.3, 0.04, 0.22], [-0.16, 1.26, -0.1, 0.22]];
+    for (const [x, y, z, r] of spots) { const m = part(head, fl, mat, x, y, z); m.scale.setScalar(r); }
+    return { core: head, face: { eye: 0.55, mouth: 0.3 } };
+  },
+  pepper(g, hex) {
+    const geo = displace(new THREE.SphereGeometry(0.55, 40, 30), v => {
+      const yy = v.y / 0.55;
+      const k = (1 + 0.11 * Math.cos(4 * ang(v))) * (1 - 0.12 * Math.max(0, -yy));
+      v.x *= k; v.z *= k;
+      if (yy > 0.75) v.y -= (yy - 0.75) * 0.2;
+    });
+    const core = part(g, geo, skinMat(hex, 'gloss', 0.22), 0, 0.68, 0);
+    core.scale.y = 1.2;
+    part(g, new THREE.CylinderGeometry(0.12, 0.14, 0.05, 10), leafMat('#3f7a2f'), 0, 1.28, 0);
+    stem(g, 1.3, 0.22, 0.05, '#3f7a2f', 0.35);
+    return { core };
+  },
+  pumpkin(g, hex) {
+    const geo = displace(new THREE.SphereGeometry(0.6, 48, 30), v => {
+      const k = 1 - 0.08 * (1 - Math.cos(10 * ang(v))) / 2;
+      v.x *= k; v.z *= k;
+      const r = Math.hypot(v.x, v.z) / 0.6;
+      if (v.y > 0) v.y -= 0.12 * Math.max(0, 1 - r * 2.2);
+    });
+    const core = part(g, geo, skinMat(hex, 'lines', 0.55), 0, 0.7, 0);
+    core.scale.y = 1.12;
+    stem(g, 1.28, 0.3, 0.07, '#5f6a2a', 0.25);
+    return { core };
+  },
+  radish(g, hex) {
+    const geo = lathe([[0.001, 0], [0.02, 0.06], [0.05, 0.25], [0.18, 0.45], [0.42, 0.66], [0.53, 0.88], [0.49, 1.08], [0.32, 1.22], [0.08, 1.3], [0.001, 1.32]]);
+    const core = part(g, geo, skinMat(hex, 'grad:#f4f1ea:bottom', 0.4), 0, 0, 0);
+    fronds(g, 1.28, 5, 0.55, leafMat(LEAF), 0.4, 0.08);
+    return { core, face: { eye: 0.72, mouth: 0.55 } };
+  },
+  apple(g, hex) {
+    const geo = displace(new THREE.SphereGeometry(0.57, 36, 26), v => {
+      const r = Math.hypot(v.x, v.z) / 0.57;
+      if (v.y > 0) v.y -= 0.14 * Math.max(0, 1 - r * 1.7);
+      else v.y += 0.08 * Math.max(0, 1 - r * 2);
+      const k = 1 + 0.06 * (v.y / 0.57);
+      v.x *= k; v.z *= k;
+    });
+    const core = part(g, geo, skinMat(hex, 'lines', 0.35), 0, 0.66, 0);
+    core.scale.y = 1.12;
+    stem(g, 1.18, 0.24, 0.035, STEM, 0.2);
+    const leaf = crown(part(g, new THREE.SphereGeometry(1, 10, 6), leafMat(LEAF), 0.14, 1.32, 0));
+    leaf.scale.set(0.16, 0.025, 0.07);
+    leaf.rotation.z = 0.5;
+    return { core };
+  },
+  banana(g, hex) {
+    const geo = displace(new THREE.CylinderGeometry(0.34, 0.34, 1.5, 7, 24), v => {
+      const t = (v.y + 0.75) / 1.5;
+      const taper = Math.pow(Math.sin(Math.PI * (0.06 + t * 0.88)), 0.55);
+      v.x *= taper; v.z *= taper;
+      v.z += 0.42 * Math.pow(2 * (t - 0.5), 2);
+    });
+    const core = part(g, geo, skinMat(hex, 'lines', 0.45), 0, 0.75, -0.1);
+    const tip = leafMat('#4a3520');
+    part(g, new THREE.CylinderGeometry(0.035, 0.05, 0.14, 6), tip, 0, 0.02, 0.33);
+    part(g, new THREE.CylinderGeometry(0.05, 0.07, 0.22, 6), leafMat('#7a6a2a'), 0, 1.54, 0.3).rotation.x = -0.4;
+    return { core, face: { eye: 0.66, mouth: 0.52 } };
+  },
+  mango(g, hex) {
+    const geo = displace(new THREE.SphereGeometry(0.5, 36, 26), v => { v.x += 0.05 * Math.cos(v.y * 3.2); });
+    const core = part(g, geo, skinMat(hex, 'grad:#7fae3a:top', 0.4), 0, 0.72, 0);
+    core.scale.set(1.05, 1.38, 0.86);
+    core.rotation.z = 0.1;
+    stem(g, 1.38, 0.1, 0.03, STEM, 0.2);
+    return { core };
+  },
+  orange(g, hex) {
+    const core = part(g, new THREE.SphereGeometry(0.58, 36, 26), skinMat(hex, 'dimple', 0.6), 0, 0.66, 0);
+    core.scale.y = 1.1;
+    stem(g, 1.28, 0.07, 0.04, '#4f7a35', 0);
+    const leaf = crown(part(g, new THREE.SphereGeometry(1, 10, 6), leafMat(DARK_LEAF), 0.13, 1.33, 0));
+    leaf.scale.set(0.16, 0.025, 0.08);
+    leaf.rotation.z = 0.35;
+    return { core };
+  },
+  grapes(g, hex) {
+    const cluster = new THREE.Group();
+    g.add(cluster);
+    const geo = new THREE.SphereGeometry(0.19, 16, 12);
+    const mat = skinMat(hex, 'gloss', 0.25);
+    for (let i = 0; i < 6; i++) {
+      const R = 0.42 * (1 - i * 0.15), y = 1.18 - i * 0.2;
+      const n = Math.max(1, Math.round((2 * Math.PI * R) / 0.34));
+      for (let k = 0; k < n; k++) {
+        const a = (k / n) * Math.PI * 2 + i * 0.5;
+        part(cluster, geo, mat, Math.cos(a) * R, y, Math.sin(a) * R);
+      }
+      if (R > 0.2) part(cluster, geo, mat, 0, y, 0);
+    }
+    stem(g, 1.32, 0.22, 0.035, STEM, 0);
+    const leaf = crown(part(g, new THREE.SphereGeometry(1, 10, 6), leafMat(LEAF), -0.18, 1.44, 0));
+    leaf.scale.set(0.24, 0.025, 0.2);
+    leaf.rotation.z = -0.3;
+    return { core: cluster };
+  },
+  watermelon(g, hex) {
+    const core = part(g, new THREE.SphereGeometry(0.56, 40, 28), skinMat(hex, 'stripes', 0.45), 0, 0.73, 0);
+    core.scale.y = 1.3;
+    stem(g, 1.44, 0.08, 0.03, '#5f7a35', 0.4);
+    return { core };
+  },
+  pineapple(g, hex) {
+    const core = part(g, new THREE.SphereGeometry(0.5, 36, 26), skinMat(hex, 'diamond', 0.8), 0, 0.66, 0);
+    core.scale.y = 1.3;
+    fronds(g, 1.25, 9, 0.62, leafMat('#3f8a3a'), 0.38, 0.09);
+    fronds(g, 1.25, 5, 0.5, leafMat('#5faa45'), 0.12, 0.07, 0.6);
+    return { core };
+  },
+  papaya(g, hex) {
+    const geo = lathe([[0.001, 0], [0.28, 0.04], [0.46, 0.25], [0.51, 0.5], [0.45, 0.8], [0.33, 1.1], [0.2, 1.3], [0.05, 1.38], [0.001, 1.4]]);
+    const core = part(g, geo, skinMat(hex, 'grad:#7fae3a:top', 0.4), 0, 0, 0);
+    stem(g, 1.38, 0.1, 0.04, '#5f7a35', 0);
+    return { core, face: { eye: 0.58, mouth: 0.42 } };
+  },
+  guava(g, hex) {
+    const geo = lathe([[0.001, 0], [0.3, 0.05], [0.52, 0.35], [0.55, 0.62], [0.46, 0.92], [0.3, 1.15], [0.13, 1.26], [0.001, 1.28]]);
+    const core = part(g, geo, skinMat(hex, 'speckle', 0.55), 0, 0, 0);
+    stem(g, 1.26, 0.12, 0.03, STEM, 0.2);
+    const leaf = crown(part(g, new THREE.SphereGeometry(1, 10, 6), leafMat(LEAF), -0.14, 1.38, 0));
+    leaf.scale.set(0.18, 0.025, 0.08);
+    leaf.rotation.z = -0.4;
+    return { core, face: { eye: 0.6, mouth: 0.44 } };
+  },
+  pomegranate(g, hex) {
+    const geo = displace(new THREE.SphereGeometry(0.56, 36, 26), v => { const k = 1 + 0.03 * Math.cos(6 * ang(v)); v.x *= k; v.z *= k; });
+    const core = part(g, geo, skinMat(hex, 'mottled', 0.4), 0, 0.64, 0);
+    core.scale.y = 1.06;
+    const dark = leafMat(shade(hex, -0.12));
+    part(g, new THREE.CylinderGeometry(0.12, 0.16, 0.14, 10), dark, 0, 1.24, 0);
+    fronds(g, 1.28, 6, 0.16, dark, 0.5, 0.045);
+    return { core };
+  },
+  strawberry(g, hex) {
+    const geo = lathe([[0.001, 0], [0.08, 0.05], [0.3, 0.35], [0.48, 0.72], [0.52, 0.98], [0.42, 1.16], [0.2, 1.24], [0.001, 1.26]]);
+    const core = part(g, geo, skinMat(hex, 'seeds', 0.35), 0, 0, 0);
+    calyx(g, 1.23, 7, 0.55, leafMat(LEAF), 0.2);
+    stem(g, 1.24, 0.18, 0.035, LEAF, 0.1);
+    return { core, face: { eye: 0.66, mouth: 0.5 } };
+  },
+  jackfruit(g, hex) {
+    const geo = displace(new THREE.SphereGeometry(0.52, 48, 36), v => {
+      v.multiplyScalar(1 + 0.05 * Math.abs(Math.sin(v.x * 28) * Math.sin(v.y * 28) * Math.sin(v.z * 28)));
+    });
+    const core = part(g, geo, skinMat(hex, 'bumps', 0.8), 0, 0.72, 0);
+    core.scale.set(1, 1.36, 0.95);
+    stem(g, 1.42, 0.14, 0.06, '#6b5a2a', 0.15);
+    return { core };
+  },
+  lychee(g, hex) {
+    const geo = displace(new THREE.SphereGeometry(0.55, 44, 32), v => {
+      v.multiplyScalar(1 + 0.035 * Math.abs(Math.sin(v.x * 20) * Math.sin(v.y * 20) * Math.sin(v.z * 20)));
+    });
+    const core = part(g, geo, skinMat(hex, 'bumps', 0.7), 0, 0.66, 0);
+    core.scale.y = 1.12;
+    stem(g, 1.27, 0.12, 0.03, STEM, 0.2);
+    return { core };
+  },
+  coconut(g, hex) {
+    const core = part(g, new THREE.SphereGeometry(0.57, 36, 26), skinMat(hex, 'fiber', 1), 0, 0.66, 0);
+    core.scale.y = 1.1;
+    for (let i = 0; i < 3; i++) {
+      const a = (i / 3) * Math.PI * 2 + Math.PI / 2;
+      crown(part(g, new THREE.SphereGeometry(0.06, 8, 6), leafMat('#2a1a0e'), Math.cos(a) * 0.12, 1.27, Math.sin(a) * 0.12)).scale.y = 0.5;
+    }
+    return { core };
+  },
+  lemon(g, hex) {
+    const geo = lathe([[0.001, 0], [0.07, 0.04], [0.32, 0.2], [0.5, 0.5], [0.53, 0.68], [0.48, 0.92], [0.3, 1.16], [0.07, 1.3], [0.001, 1.34]]);
+    const core = part(g, geo, skinMat(hex, 'dimple', 0.45), 0, 0, 0);
+    stem(g, 1.32, 0.06, 0.04, '#7a8a35', 0);
+    return { core, face: { eye: 0.64, mouth: 0.48 } };
+  },
+  lime(g, hex) {
+    const geo = lathe([[0.001, 0], [0.08, 0.04], [0.4, 0.22], [0.55, 0.55], [0.55, 0.75], [0.42, 1.04], [0.1, 1.24], [0.001, 1.27]]);
+    const core = part(g, geo, skinMat(hex, 'dimple', 0.45), 0, 0, 0);
+    stem(g, 1.25, 0.06, 0.04, '#5f7a35', 0);
+    return { core, face: { eye: 0.64, mouth: 0.48 } };
+  },
+};
+
+const ray = new THREE.Raycaster();
+// Finds the front surface (towards -Z) of the core at a given height and sideways offset.
+function frontZ(core, x, y, fallback) {
+  ray.set(new THREE.Vector3(x, y, -5), new THREE.Vector3(0, 0, 1));
+  const hit = ray.intersectObject(core, true)[0];
+  return hit ? hit.point.z : fallback;
+}
+
+// Builds a playable character. Forward is -Z, feet at y = 0.
+export function buildCharacter({ char = 'potato', color = 0, hat = 'none', team = -1, variant = 0 } = {}) {
+  const root = new THREE.Group();
+  const wobble = new THREE.Group(); // squashes while walking (pivot at the feet)
+  const body = new THREE.Group();
+  wobble.add(body);
+  root.add(wobble);
+  const id = BUILDERS[char] ? char : 'potato';
+  const hex = charColor(id, color);
+  const { core, face = {} } = BUILDERS[id](body, hex, variant);
+
+  // fit the main body (not leaves or stems) into the standard player size
+  body.updateMatrixWorld(true);
+  const box = new THREE.Box3();
+  body.traverse(o => {
+    if (!o.isMesh || o.userData.crown || o.userData.noFit) return;
+    let p = o.parent, skip = false;
+    while (p && p !== body) { if (p.userData.crown) skip = true; p = p.parent; }
+    if (!skip) box.expandByObject(o);
+  });
+  const size = box.getSize(new THREE.Vector3());
+  const k = Math.min(1.45 / size.y, 1.12 / Math.max(size.x, size.z));
+  body.scale.setScalar(k);
+  const ctr = box.getCenter(new THREE.Vector3());
+  body.position.set(-ctr.x * k, -box.min.y * k + 0.02, -ctr.z * k);
+  wobble.updateMatrixWorld(true);
+
+  // face on the front of the core
+  const cb = new THREE.Box3().setFromObject(core);
+  const eyeY = cb.min.y + (cb.max.y - cb.min.y) * (face.eye ?? 0.68);
+  const mouthY = cb.min.y + (cb.max.y - cb.min.y) * (face.mouth ?? 0.52);
+  const white = faceMats.white, black = faceMats.black;
   for (const s of [-1, 1]) {
-    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.11, 14, 10), white);
-    eye.position.set(s * 0.15, 1.02, -0.39);
-    const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.055, 10, 8), black);
+    const z = frontZ(core, s * 0.15, eyeY, -0.4);
+    const eye = new THREE.Mesh(faceGeo.eye, white);
+    eye.position.set(s * 0.15, eyeY, z + 0.05);
+    const pupil = new THREE.Mesh(faceGeo.pupil, black);
     pupil.position.set(0, 0, -0.08);
     eye.add(pupil);
-    root.add(eye);
-    const brow = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.03, 0.03), std(0x3a2414));
-    brow.position.set(s * 0.15, 1.16, -0.43);
+    wobble.add(eye);
+    const brow = new THREE.Mesh(faceGeo.brow, faceMats.brow);
+    brow.position.set(s * 0.15, eyeY + 0.14, z - 0.02);
     brow.rotation.z = s * -0.15;
-    root.add(brow);
+    wobble.add(brow);
   }
-  const mouth = new THREE.Mesh(new THREE.TorusGeometry(0.09, 0.022, 6, 14, Math.PI), std(0x3a1a10));
-  mouth.position.set(0, 0.82, -0.45);
+  const mz = frontZ(core, 0, mouthY, -0.45);
+  const mouth = new THREE.Mesh(faceGeo.mouth, faceMats.mouth);
+  mouth.position.set(0, mouthY, mz + 0.005);
   mouth.rotation.set(0.25, 0, Math.PI);
-  root.add(mouth);
+  wobble.add(mouth);
 
+  // team ring at the feet
   if (team >= 0) {
-    const band = new THREE.Mesh(new THREE.TorusGeometry(0.535, 0.05, 8, 28), std(TEAMS[team].color, 0.5));
-    band.rotation.x = Math.PI / 2;
-    band.scale.set(1, 0.93, 1);
-    band.position.y = 0.55;
-    root.add(band);
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.55, 0.045, 6, 32), std(TEAMS[team].color, 0.4, 0, { emissive: TEAMS[team].color, emissiveIntensity: 0.35 }));
+    ring.rotation.x = Math.PI / 2;
+    ring.position.y = 0.06;
+    root.add(ring);
   }
 
+  // hat sits on top of the body; leafy tops make way for it
+  const top = box.max.y * k + body.position.y;
+  if (hat !== 'none') body.traverse(o => { if (o.userData.crown) o.visible = false; });
   const hatMesh = buildHat(hat);
-  hatMesh.position.y = 1.45;
+  hatMesh.position.y = top - 0.05;
   hatMesh.rotation.z = 0.08;
-  root.add(hatMesh);
+  wobble.add(hatMesh);
 
+  const halfW = Math.min(0.55, (size.x * k) / 2);
   const gunPivot = new THREE.Group();
-  gunPivot.position.set(0.42, 0.75, -0.25);
+  gunPivot.position.set(Math.max(0.32, halfW * 0.85), 0.75, -0.25);
   root.add(gunPivot);
-  root.userData = { body, gunPivot, gun: null, gunKey: null };
+  root.userData = { body: wobble, gunPivot, gun: null, gunKey: null, char: id, hex };
   return root;
+}
+
+const faceGeo = {
+  eye: new THREE.SphereGeometry(0.11, 14, 10),
+  pupil: new THREE.SphereGeometry(0.055, 10, 8),
+  brow: new THREE.BoxGeometry(0.14, 0.03, 0.03),
+  mouth: new THREE.TorusGeometry(0.09, 0.022, 6, 14, Math.PI),
+};
+const faceMats = { white: std(0xffffff, 0.3), black: std(0x111111, 0.3), brow: std(0x3a2414), mouth: std(0x3a1a10) };
+for (const m of Object.values(faceMats)) m.userData.keep = true;
+
+// Kept for older callers: a potato is just one of the characters.
+export function buildPotato(opts = {}) { return buildCharacter({ ...opts, char: 'potato' }); }
+
+// Small rounded nub in the character's colour (the first-person "hand")
+export function buildNub(hex) {
+  const m = new THREE.Mesh(lumpyGeometry(1), skinMat(hex, 'speckle', 0.7));
+  return m;
 }
 
 export function setPotatoGun(potato, key) {

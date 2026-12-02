@@ -8,7 +8,7 @@ import { WebSocketServer } from 'ws';
 import {
   TICK_RATE, PLAYER, REGEN_DELAY, REGEN_RATE, RESPAWN_TIME, SPAWN_PROTECT, MAX_PLAYERS, BOT_FILL,
   WEAPONS, PRIMARIES, GRENADE, MELEE, MODES, TEAMS, STREAKS, HOTFRIES_TIME, GOLDEN_TIME,
-  COLORS, HATS, PICKUP_RESPAWN, shotDamage,
+  HATS, CHARACTERS, CHARACTER_IDS, charDef, PICKUP_RESPAWN, shotDamage,
 } from './shared/constants.js';
 import { MAPS } from './shared/maps.js';
 import { moveBody, lineOfSight, raycastMap, raySphere, HITBOX } from './shared/physics.js';
@@ -146,7 +146,7 @@ class Room {
   }
 
   info(p) {
-    return { id: p.id, name: p.name, color: p.color, hat: p.hat, team: p.team, weapon: p.weapon,
+    return { id: p.id, name: p.name, char: p.char, color: p.color, hat: p.hat, team: p.team, weapon: p.weapon,
       bot: p.bot, kills: p.kills, deaths: p.deaths, score: p.score, ping: p.ping };
   }
 
@@ -179,8 +179,9 @@ class Room {
       for (let i = bots.length; i < want; i++) {
         const name = BOT_NAMES.find(n => !used.has(n)) || 'Bot' + i;
         used.add(name);
+        const ch = CHARACTERS[Math.floor(Math.random() * CHARACTERS.length)];
         const b = makePlayer(null, {
-          name, color: Math.floor(Math.random() * COLORS.length), hat: HATS[Math.floor(Math.random() * HATS.length)],
+          name, char: ch.id, color: Math.floor(Math.random() * ch.colors.length), hat: HATS[Math.floor(Math.random() * HATS.length)],
           weapon: ['rifle', 'smg', 'shotgun', 'dmr', 'rifle'][Math.floor(Math.random() * 5)],
         });
         b.bot = true;
@@ -788,7 +789,8 @@ function normDir(d) {
 function makePlayer(ws, m) {
   return {
     id: nextId++, ws, bot: false, name: cleanName(m.name),
-    color: clamp(Number(m.color) | 0, 0, COLORS.length - 1),
+    char: CHARACTER_IDS.includes(m.char) ? m.char : 'potato',
+    color: clamp(Number(m.color) | 0, 0, charDef(CHARACTER_IDS.includes(m.char) ? m.char : 'potato').colors.length - 1),
     hat: HATS.includes(m.hat) ? m.hat : 'none',
     weapon: PRIMARIES.includes(m.weapon) ? m.weapon : 'rifle',
     pendingWeapon: PRIMARIES.includes(m.weapon) ? m.weapon : 'rifle',

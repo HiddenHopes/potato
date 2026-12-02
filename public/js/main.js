@@ -2,7 +2,7 @@
 import * as THREE from 'three';
 import {
   PLAYER, WEAPONS, PRIMARIES, GRENADE, MELEE, MODES, TEAMS, STREAKS, HOTFRIES_TIME, GOLDEN_TIME,
-  COLORS, HATS, RESPAWN_TIME, SEND_RATE,
+  HATS, RESPAWN_TIME, SEND_RATE, CHARACTERS, CHARACTER_IDS, charDef, charColor,
 } from '/shared/constants.js';
 import { MAPS } from '/shared/maps.js';
 import { moveBody, raycastMap, rayPlayer } from '/shared/physics.js';
@@ -22,12 +22,15 @@ const store = {
 };
 const settings = { sens: store.get('sens', 1), fov: store.get('fov', 80), vol: store.get('vol', 0.6) };
 const profile = {
-  name: store.get('name', ''), color: store.get('color', 0), hat: store.get('hat', 'none'),
+  name: store.get('name', ''), char: store.get('char', 'potato'), color: store.get('color', 0), hat: store.get('hat', 'none'),
   weapon: store.get('weapon', 'rifle'), mode: store.get('mode', 'ffa'),
   map: store.get('map', -1), // -1 = rotate through every map
 };
 if (!Number.isInteger(profile.map) || profile.map < -1 || profile.map >= MAPS.length) profile.map = -1;
 if (!PRIMARIES.includes(profile.weapon)) profile.weapon = 'rifle';
+if (!CHARACTER_IDS.includes(profile.char)) profile.char = 'potato';
+if (!(profile.color >= 0 && profile.color < charDef(profile.char).colors.length)) profile.color = 0;
+const myHex = () => charColor(profile.char, profile.color);
 if (!MODES[profile.mode]) profile.mode = 'ffa';
 A.setVolume(settings.vol);
 
@@ -112,7 +115,7 @@ function weaponStats(w) {
   ];
 }
 
-const icons = { guns: {}, maps: {} }; // data URLs, filled in by makeIcons()
+const icons = { guns: {}, maps: {}, chars: {} }; // data URLs, filled in by makeIcons()
 
 function buildWeaponGrid(el, small, onPick) {
   el.innerHTML = '';
@@ -142,19 +145,13 @@ function initMenu() {
   $('name').value = profile.name;
   $('name').addEventListener('input', () => { profile.name = $('name').value; store.set('name', profile.name); });
 
-  const colors = $('colors');
-  COLORS.forEach((c, i) => {
-    const s = document.createElement('div');
-    s.className = 'swatch' + (i === profile.color ? ' sel' : '');
-    s.style.background = `radial-gradient(circle at 35% 30%, ${c.hex}, ${c.hex} 40%, #00000055)`;
-    s.title = c.name;
-    s.onclick = () => {
-      profile.color = i; store.set('color', i);
-      [...colors.children].forEach((x, j) => x.classList.toggle('sel', j === i));
-      rebuildPreview();
-    };
-    colors.appendChild(s);
-  });
+  // character tabs (veggies / fruits) and grid
+  G.charGroup = charDef(profile.char).group;
+  for (const b of document.querySelectorAll('.char-tab')) {
+    b.onclick = () => { G.charGroup = b.dataset.group; buildCharGrid(); };
+  }
+  buildCharGrid();
+  buildSwatches();
 
   const hats = $('hats');
   for (const h of HATS) {
@@ -248,6 +245,50 @@ function initMenu() {
   $('btnRespawn').onclick = requestRespawn;
 }
 
+// ---------------------------------------------------------------- character picker
+function buildCharGrid() {
+  for (const b of document.querySelectorAll('.char-tab')) b.classList.toggle('sel', b.dataset.group === G.charGroup);
+  const el = $('chars');
+  el.innerHTML = '';
+  for (const ch of CHARACTERS.filter(c => c.group === G.charGroup)) {
+    const b = document.createElement('button');
+    b.className = 'charcard' + (ch.id === profile.char ? ' sel' : '');
+    b.dataset.char = ch.id;
+    b.title = ch.name;
+    b.innerHTML = `<span class="charimg">${icons.chars[ch.id] ? `<img src="${icons.chars[ch.id]}" alt="">` : ''}</span><small>${esc(ch.name)}</small>`;
+    b.onclick = () => {
+      profile.char = ch.id; store.set('char', ch.id);
+      profile.color = 0; store.set('color', 0);
+      for (const c of el.children) c.classList.toggle('sel', c.dataset.char === ch.id);
+      buildSwatches();
+      rebuildPreview();
+    };
+    el.appendChild(b);
+  }
+  $('charName').textContent = charDef(profile.char).name;
+}
+
+function buildSwatches() {
+  const el = $('colors');
+  el.innerHTML = '';
+  const list = charDef(profile.char).colors;
+  list.forEach((c, i) => {
+    const s = document.createElement('button');
+    s.className = 'swatch' + (i === profile.color ? ' sel' : '');
+    s.style.background = `radial-gradient(circle at 35% 30%, ${c.hex}, ${c.hex} 40%, #00000055)`;
+    s.title = c.name;
+    s.setAttribute('aria-label', c.name);
+    s.onclick = () => {
+      profile.color = i; store.set('color', i);
+      [...el.children].forEach((x, j) => x.classList.toggle('sel', j === i));
+      rebuildPreview();
+    };
+    el.appendChild(s);
+  });
+  $('varietyRow').hidden = list.length < 2;
+  $('charName').textContent = charDef(profile.char).name;
+}
+
 // ---------------------------------------------------------------- map picker
 function buildMapGrid() {
   const el = $('maps');
@@ -306,6 +347,22 @@ function makeIcons() {
     disposeTree(s);
   }
 
+  // characters: three-quarter front view
+  r.setSize(120, 120, false);
+  for (const ch of CHARACTERS) {
+    const s = new THREE.Scene();
+    lightUp(s);
+    const c = M.buildCharacter({ char: ch.id, color: 0, variant: 3 });
+    c.rotation.y = Math.PI + 0.45;
+    s.add(c);
+    const cam = new THREE.PerspectiveCamera(30, 1, 0.1, 20);
+    cam.position.set(0, 1.25, 3.9);
+    cam.lookAt(0, 0.8, 0);
+    r.setClearColor(0x000000, 0);
+    r.render(s, cam);
+    icons.chars[ch.id] = r.domElement.toDataURL('image/png');
+  }
+
   // maps: aerial view
   r.setSize(320, 180, false);
   MAPS.forEach((m, i) => {
@@ -329,6 +386,7 @@ function makeIcons() {
     if (!el.firstChild && icons.guns[el.dataset.gun]) el.innerHTML = `<img src="${icons.guns[el.dataset.gun]}" alt="">`;
   }
   buildMapGrid();
+  buildCharGrid();
   updateWeaponIcon(true);
 }
 
@@ -443,7 +501,7 @@ function initPreview() {
 function rebuildPreview() {
   if (!pv.scene) return;
   if (pv.potato) pv.scene.remove(pv.potato);
-  pv.potato = M.buildPotato({ color: profile.color, hat: profile.hat, variant: 3 });
+  pv.potato = M.buildCharacter({ char: profile.char, color: profile.color, hat: profile.hat, variant: 3 });
   M.setPotatoGun(pv.potato, profile.weapon);
   pv.scene.add(pv.potato);
 }
@@ -506,7 +564,7 @@ async function joinGame(opts) {
   $('menuMsg').textContent = 'Connecting…';
   try { await wakeServer(); await connect(); } catch (e) { $('menuMsg').textContent = e.message; return; }
   $('menuMsg').textContent = '';
-  send({ t: 'join', name: profile.name, color: profile.color, hat: profile.hat, weapon: profile.weapon, mode: profile.mode, map: profile.map, ...opts });
+  send({ t: 'join', name: profile.name, char: profile.char, color: profile.color, hat: profile.hat, weapon: profile.weapon, mode: profile.mode, map: profile.map, ...opts });
 }
 
 function handle(m) {
@@ -681,7 +739,7 @@ function addPlayer(info) {
   const p = { info, buf: [], alive: false, hp: 100, wslot: 0, mesh: null, tag: null, pos: null, prot: false, gold: false };
   G.players.set(info.id, p);
   if (info.id !== G.myId) {
-    p.mesh = M.buildPotato({ color: info.color, hat: info.hat, team: isTeams() ? info.team : -1, variant: info.id });
+    p.mesh = M.buildCharacter({ char: info.char, color: info.color, hat: info.hat, team: isTeams() ? info.team : -1, variant: info.id });
     M.setPotatoGun(p.mesh, info.weapon);
     p.mesh.visible = false;
     scene.add(p.mesh);
@@ -773,7 +831,7 @@ function interpolatePlayers() {
       p.mesh.userData.gunPivot.rotation.x = s.pi;
       const body = p.mesh.userData.body;
       const wob = moving ? Math.sin(nowMs() / 70 + p.info.id) * 0.04 : 0;
-      body.scale.set(0.95 - wob * 0.5, 1.36 + wob, 0.88 - wob * 0.5);
+      body.scale.set(1 - wob * 0.5, 1 + wob * 0.8, 1 - wob * 0.5);
     }
     const blink = p.prot && Math.floor(nowMs() / 120) % 2 === 0;
     p.mesh.visible = p.alive && !!p.pos && !blink;
@@ -842,7 +900,7 @@ function die(m) {
   me.killer = m.k !== G.myId ? m.k : null;
   me.deathPos = [me.x, me.y, me.z];
   me.ads = false;
-  mashBurst(me.x, me.y + 0.7, me.z, profile.color);
+  mashBurst(me.x, me.y + 0.7, me.z, myHex());
   A.playSquish(0);
   const killerName = me.killer ? pname(me.killer) : null;
   $('deathTitle').textContent = ['You got mashed!', 'Fried!', 'Baked!', 'Hashed!', 'Peeled!'][Math.floor(Math.random() * 5)];
@@ -882,7 +940,7 @@ function onKill(m) {
   if (m.v === G.myId) die(m);
   else if (victim && victim.pos) {
     victim.alive = false;
-    mashBurst(victim.pos.x, victim.pos.y + 0.7, victim.pos.z, victim.info.color);
+    mashBurst(victim.pos.x, victim.pos.y + 0.7, victim.pos.z, charColor(victim.info.char, victim.info.color));
     A.playSquish(Math.hypot(victim.pos.x - me.x, victim.pos.z - me.z));
   }
   if (m.k === G.myId && m.v !== G.myId) {
@@ -1149,7 +1207,7 @@ function tryFire() {
         hits.push(hit);
         const p = G.players.get(hit.id);
         burst(end, 4, 0xf4e4b8, 3, 0.07, 0.5);
-        if (p) burst(end, 2, new THREE.Color(COLORS[p.info.color]?.hex ?? '#a8743f').getHex(), 3, 0.06, 0.5);
+        if (p) burst(end, 2, new THREE.Color(charColor(p.info.char, p.info.color)).getHex(), 3, 0.06, 0.5);
       } else if (best < 300) {
         burst(end, 3, 0x9a8a70, 2, 0.06, 0.4);
       }
@@ -1211,12 +1269,12 @@ const flashLight = new THREE.PointLight(0xffb347, 0, 8, 2);
 scene.add(flashLight);
 
 function setViewmodel() {
-  const key = curKey();
+  const key = curKey() + '|' + myHex();
   if (vm.key === key) return;
   if (vm.gun) vmScene.remove(vm.gun);
-  vm.gun = M.buildGun(key);
-  // a little potato hand holding the gun
-  const nub = M.buildMiniPotato(profile.color);
+  vm.gun = M.buildGun(curKey());
+  // a little hand in your character's colour holding the gun
+  const nub = M.buildNub(myHex());
   nub.scale.set(0.1, 0.1, 0.12);
   nub.position.set(0.02, -0.1, 0.05);
   vm.gun.add(nub);
@@ -1293,8 +1351,8 @@ function burst(p, n, color, speed, size, life, opts = {}) {
   }
 }
 
-function mashBurst(x, y, z, colorIdx) {
-  const skin = new THREE.Color(COLORS[colorIdx]?.hex ?? '#a8743f').getHex();
+function mashBurst(x, y, z, hex) {
+  const skin = new THREE.Color(hex || '#a8743f').getHex();
   burst([x, y, z], 16, 0xf4e4b8, 7, 0.16, 1.6, { up: 0.8 });
   burst([x, y, z], 8, skin, 6, 0.18, 1.6, { up: 0.8 });
   burst([x, y, z], 6, 0xf2c94c, 6, 0.1, 1.6, { up: 1, long: true }); // fries!
@@ -1494,7 +1552,7 @@ function rosterRows(limit) {
     const dead = mine ? !me.alive : !p?.alive;
     const team = isTeams() && i.team >= 0 ? ` style="--team:${TEAMS[i.team].color}"` : '';
     return `<li class="${mine ? 'me' : ''}${dead ? ' dead' : ''}${team ? ' team' : ''}"${team}>
-      <span class="rk">${n + 1}</span><span class="dot" style="background:${COLORS[i.color]?.hex ?? '#c8a165'}"></span>
+      <span class="rk">${n + 1}</span><span class="dot" style="background:${charColor(i.char, i.color)}" title="${esc(charDef(i.char).name)}"></span>
       <span class="nm">${esc(i.name)}${i.bot ? '<small>bot</small>' : ''}</span><span class="sc">${i.score}</span></li>`;
   }).join('');
   return { rows, count: list.length, more: Math.max(0, list.length - limit) };
@@ -1741,7 +1799,10 @@ function frame() {
   }
 }
 
-if (new URLSearchParams(location.search).has('debug')) window.__spud = { G, me, input };
+if (new URLSearchParams(location.search).has('debug')) {
+  window.__spud = { G, me, input };
+  window.__spudDev = { M, THREE, CHARACTERS }; // lets test scripts render models
+}
 
 initMenu();
 initPreview();
