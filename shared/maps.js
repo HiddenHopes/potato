@@ -158,6 +158,7 @@ function spudFarm() {
   return finish({
     id: 'farm', name: 'Spud Farm', desc: 'Open fields, barns and watchtowers', theme: 'farm', size: 40,
     boxes, spawnXZ, pickupXZ,
+    hides: [['bush', -6, -20], ['bush', 6, 20], ['grass', -24, -9, 4.4, 4.4], ['grass', 24, 9, 4.4, 4.4], ['bush', -36, 16], ['bush', 36, -16], ['bush', 16, 34], ['bush', -16, -34], ['hedge', -18, 19, 8, 1.7], ['hedge', 18, -19, 8, 1.7]],
     hills: [[0, 2, 0], [-22, 0, -20], [22, 0, 20]],
     sky: 0x9fd4ff, fog: 0xbfe2ff, sun: 0xfff2d6,
   });
@@ -243,6 +244,7 @@ function fryFactory() {
   return finish({
     id: 'factory', name: 'Fry Factory', desc: 'Catwalks, vats and containers', theme: 'factory', size: 34,
     boxes, spawnXZ, pickupXZ,
+    hides: [['steam', -15, 20], ['steam', 15, -20], ['steam', -26, 14.5], ['steam', 26, -14.5]],
     hills: [[0, 3, 0], [0, 3.5, -30], [0, 3.5, 30]],
     sky: 0xf2c48d, fog: 0xe8c9a0, sun: 0xffe0b0,
   });
@@ -303,6 +305,7 @@ function taterTown() {
   return finish({
     id: 'town', name: 'Tater Town', desc: 'Houses, rooftops and a market plaza', theme: 'town', size: 36,
     boxes, spawnXZ, pickupXZ,
+    hides: [['hedge', -26, -7, 1.7, 6], ['hedge', 26, 7, 1.7, 6], ['hedge', -8, 24, 6, 1.7], ['hedge', 8, -24, 6, 1.7], ['bush', -30, -22], ['bush', 30, 22]],
     hills: [[0, 0, 0], [-18, 0, -18], [18, 0, 18]],
     sky: 0x8ccfff, fog: 0xd3ebff, sun: 0xfff3dc,
   });
@@ -368,6 +371,7 @@ function chipCanyon() {
   return finish({
     id: 'canyon', name: 'Chip Canyon', desc: 'Desert mesas joined by a high bridge', theme: 'canyon', size: 40,
     boxes, spawnXZ, pickupXZ,
+    hides: [['brush', -28, -13], ['brush', 28, 13], ['brush', -12, -21], ['brush', 12, 21], ['brush', -30, 24], ['brush', 30, -24], ['brush', 0, -28]],
     hills: [[-16, 3, 0], [16, 3, 0], [0, 0, -24]],
     sky: 0x7fc3ee, fog: 0xf0d7a8, sun: 0xffe3b0,
   });
@@ -428,6 +432,7 @@ function frostyFreezer() {
   return finish({
     id: 'snow', name: 'Frosty Freezer', desc: 'Ice blocks, snow forts and towers', theme: 'snow', size: 34,
     boxes, spawnXZ, pickupXZ,
+    hides: [['snowbush', -15, -5], ['snowbush', 15, 5], ['snowbush', -21, 25], ['snowbush', 21, -25], ['snowbush', -3, -27], ['snowbush', 3, 27]],
     hills: [[0, 2, 0], [-20, 0, 20], [20, 0, -20]],
     sky: 0xa9cdf0, fog: 0xe3eef8, sun: 0xffffff,
   });
@@ -437,7 +442,13 @@ function finish(m) {
   const boxes = m.boxes;
   m.spawns = m.spawnXZ.map(([x, z, maxY = 50]) => [x, groundAt(x, z, boxes, maxY), z]);
   m.pickups = m.pickupXZ.map(([kind, x, z, maxY = 10]) => ({ kind, x, y: groundAt(x, z, boxes, maxY), z }));
-  m.waypoints = [...m.spawns, ...m.pickups.map(p => [p.x, p.y, p.z]), ...m.hills];
+  // hiding places: [kind, x, z, w?, d?, h?]. Round ones use an ellipse footprint, hedges a rectangle.
+  const HIDE_SIZE = { bush: [3, 3, 1.9], grass: [4, 4, 1.85], hedge: [6, 1.7, 1.9], steam: [3.4, 3.4, 2.6], brush: [3, 3, 1.8], snowbush: [3.2, 3.2, 2] };
+  m.hides = (m.hides || []).map(([kind, x, z, w, d, h]) => {
+    const def = HIDE_SIZE[kind];
+    return { kind, x, z, w: w ?? def[0], d: d ?? def[1], h: h ?? def[2], y: groundAt(x, z, boxes, 0.5), round: kind !== 'hedge' };
+  });
+  m.waypoints = [...m.spawns, ...m.pickups.map(p => [p.x, p.y, p.z]), ...m.hills, ...m.hides.map(h => [h.x, h.y, h.z])];
   return m;
 }
 

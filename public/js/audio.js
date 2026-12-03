@@ -113,3 +113,46 @@ export function playStreak() {
   [523, 659, 784, 1046].forEach((f, i) => tone({ freq: f, type: 'triangle', dur: 0.18, vol: 0.2, delay: i * 0.09 }));
 }
 export function playChat() { tone({ freq: 880, type: 'sine', dur: 0.06, vol: 0.08 }); }
+
+// ---- funny deaths, hiding and UI
+// Character death sounds: squish (soft), splat (juicy), crunch (crisp veg), pop (balloon-ish), sizzle, boing
+export function playDeath(kind, dist = 0) {
+  const v = distVol(dist);
+  switch (kind) {
+    case 'splat':
+      noiseBurst({ freq: 700, q: 2, type: 'bandpass', dur: 0.3, vol: v * 0.9, rate: 0.7 });
+      tone({ freq: 260, to: 70, type: 'sine', dur: 0.25, vol: v * 0.5 });
+      noiseBurst({ freq: 2500, q: 1, type: 'highpass', dur: 0.12, vol: v * 0.3, delay: 0.05 });
+      break;
+    case 'crunch':
+      for (let i = 0; i < 4; i++) noiseBurst({ freq: 1800 + Math.random() * 1500, q: 3, type: 'bandpass', dur: 0.05, vol: v * 0.6, delay: i * 0.035 });
+      tone({ freq: 180, to: 90, type: 'triangle', dur: 0.15, vol: v * 0.35 });
+      break;
+    case 'pop':
+      tone({ freq: 900, to: 140, type: 'sine', dur: 0.12, vol: v * 0.7 });
+      noiseBurst({ freq: 3000, q: 0.8, type: 'highpass', dur: 0.08, vol: v * 0.6 });
+      break;
+    case 'sizzle':
+      noiseBurst({ freq: 5000, q: 0.6, type: 'highpass', dur: 0.9, vol: v * 0.35 });
+      tone({ freq: 220, to: 80, type: 'sawtooth', dur: 0.3, vol: v * 0.15 });
+      break;
+    case 'boing':
+      tone({ freq: 180, to: 620, type: 'triangle', dur: 0.3, vol: v * 0.45 });
+      tone({ freq: 620, to: 240, type: 'sine', dur: 0.25, vol: v * 0.3, delay: 0.18 });
+      break;
+    default: playSquish(dist);
+  }
+}
+export function playSlip() {
+  tone({ freq: 300, to: 1400, type: 'sine', dur: 0.35, vol: 0.3 });
+  tone({ freq: 1400, to: 200, type: 'triangle', dur: 0.4, vol: 0.2, delay: 0.3 });
+}
+export function playRustle(vol = 0.25) { noiseBurst({ freq: 3200, q: 0.7, type: 'bandpass', dur: 0.22, vol }); }
+export function playReady() {
+  [392, 523, 659].forEach((f, i) => tone({ freq: f, type: 'triangle', dur: 0.14, vol: 0.18, delay: i * 0.07 }));
+}
+export function playHeartbeat() {
+  tone({ freq: 70, to: 45, type: 'sine', dur: 0.12, vol: 0.35 });
+  tone({ freq: 65, to: 40, type: 'sine', dur: 0.12, vol: 0.28, delay: 0.16 });
+}
+export function playTap() { tone({ freq: 1200, type: 'sine', dur: 0.03, vol: 0.05 }); }

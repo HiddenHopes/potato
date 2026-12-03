@@ -8,10 +8,10 @@ import { WebSocketServer } from 'ws';
 import {
   TICK_RATE, PLAYER, REGEN_DELAY, REGEN_RATE, RESPAWN_TIME, SPAWN_PROTECT, MAX_PLAYERS, BOT_FILL,
   WEAPONS, PRIMARIES, GRENADE, MELEE, MODES, TEAMS, STREAKS, HOTFRIES_TIME, GOLDEN_TIME,
-  HATS, CHARACTERS, CHARACTER_IDS, charDef, PICKUP_RESPAWN, shotDamage,
+  HATS, CHARACTERS, CHARACTER_IDS, charDef, PICKUP_RESPAWN, shotDamage, DIFFICULTY, HIDE_REVEAL,
 } from './shared/constants.js';
 import { MAPS } from './shared/maps.js';
-import { moveBody, lineOfSight, raycastMap, raySphere, HITBOX } from './shared/physics.js';
+import { moveBody, lineOfSight, raycastMap, raySphere, hideAt, HITBOX } from './shared/physics.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
@@ -97,11 +97,12 @@ function cleanName(n) {
 // ---------------------------------------------------------------- Room
 class Room {
   // mapChoice: a map index to always play, or -1 to rotate through every map
-  constructor(code, mode, isPublic, bots, mapChoice = -1) {
+  constructor(code, mode, isPublic, bots, mapChoice = -1, difficulty = 'normal') {
     this.code = code;
     this.mode = mode;
     this.isPublic = isPublic;
     this.botsEnabled = bots;
+    this.difficulty = DIFFICULTY[difficulty] ? difficulty : 'normal';
     this.mapChoice = mapChoice;
     this.players = new Map();
     this.projectiles = [];
@@ -116,8 +117,10 @@ class Room {
   nextMapIndex() { return this.mapChoice >= 0 ? this.mapChoice : (this.mapIndex + 1) % MAPS.length; }
   summary() {
     return { name: this.code, mode: this.mode, map: this.map.name, rotate: this.mapChoice < 0, max: MAX_PLAYERS,
+      bots: this.botsEnabled, difficulty: this.difficulty,
       players: [...this.players.values()].map(p => ({ name: p.name, bot: !!p.bot })) };
   }
+  get diff() { return DIFFICULTY[this.difficulty]; }
   humans() { return [...this.players.values()].filter(p => !p.bot); }
 
   startRound() {
@@ -147,7 +150,7 @@ class Room {
 
   info(p) {
     return { id: p.id, name: p.name, char: p.char, color: p.color, hat: p.hat, team: p.team, weapon: p.weapon,
-      bot: p.bot, kills: p.kills, deaths: p.deaths, score: p.score, ping: p.ping };
+      bot: p.bot, kills: p.kills, deaths: p.deaths, score: p.score, ping: p.ping, ready: !!p.ready };
   }
 
   pickTeam() {
@@ -176,16 +179,22 @@ class Room {
       for (const b of bots.slice(want)) this.removePlayer(b);
     } else {
       const used = new Set(bots.map(b => b.name));
+      const D = this.diff;
+      // tougher bots also pick the long-range guns
+      const guns = this.difficulty === 'easy' ? ['rifle', 'smg', 'shotgun', 'smg']
+        : this.difficulty === 'normal' ? ['rifle', 'smg', 'shotgun', 'dmr', 'rifle']
+          : ['rifle', 'smg', 'shotgun', 'dmr', 'dmr', 'rifle'];
       for (let i = bots.length; i < want; i++) {
         const name = BOT_NAMES.find(n => !used.has(n)) || 'Bot' + i;
         used.add(name);
         const ch = CHARACTERS[Math.floor(Math.random() * CHARACTERS.length)];
         const b = makePlayer(null, {
           name, char: ch.id, color: Math.floor(Math.random() * ch.colors.length), hat: HATS[Math.floor(Math.random() * HATS.length)],
-          weapon: ['rifle', 'smg', 'shotgun', 'dmr', 'rifle'][Math.floor(Math.random() * 5)],
+          weapon: guns[Math.floor(Math.random() * guns.length)],
         });
         b.bot = true;
-        b.skill = rand(0.45, 0.8);
+        b.ready = true;
+        b.skill = rand(D.skill[0], D.skill[1]);
         this.addPlayer(b);
         this.spawn(b);
       }
@@ -237,12 +246,14 @@ class Room {
     this.send(p, { t: 'inv', nades: p.nades });
   }
 
-  protectedNow(p) { return now() - p.spawnAt < SPAWN_PROTECT * 1000; }
+  // Players who have joined but not started yet (still on the "click to play" screen) can't be hurt.
+  protectedNow(p) { return !p.ready || now() - p.spawnAt < SPAWN_PROTECT * 1000; }
 
   // ------------------------------------------------------------ combat
   damage(victim, amount, attacker, weapon, head, srcPos) {
     if (!victim.alive || this.state !== 'playing') return;
     if (this.protectedNow(victim)) return;
+    if (attacker && attacker !== victim && !attacker.ready) return;
     if (attacker && attacker !== victim && this.cfg.teams && attacker.team === victim.team) return;
     if (attacker === victim) amount *= 0.5;
     amount = Math.round(amount);
@@ -284,6 +295,7 @@ class Room {
     }
     this.broadcast({
       t: 'kill', k: attacker ? attacker.id : victim.id, v: victim.id, w: weapon, hd: !!head,
+      p: [r2(victim.x), r2(victim.y), r2(victim.z)], // where the funny death effect plays
       ks: attacker ? [attacker.kills, attacker.deaths, attacker.score] : null,
       vs: [victim.kills, victim.deaths, victim.score],
       st: streakMsg,
@@ -318,7 +330,7 @@ class Room {
 
   // ------------------------------------------------------------ messages
   onState(p, m) {
-    if (!p.alive) return;
+    if (!p.alive || !p.ready) return; // not started yet: stay put at the spawn point
     if (!Array.isArray(m.p) || m.p.length !== 3 || !m.p.every(isNum)) return;
     const t = now();
     const elapsed = Math.min(1, (t - p.lastSt) / 1000);
@@ -380,12 +392,13 @@ class Room {
     const t = now();
     if (t - p.lastShot < (w.rate / mult) * 0.7) return false;
     p.lastShot = t;
+    p.lastAttack = t; // firing gives away a hiding place
     if (t - p.spawnAt < SPAWN_PROTECT * 1000) p.spawnAt = 0; // shooting drops protection
     return true;
   }
 
   onShot(p, m) {
-    if (!p.alive || this.state !== 'playing') return;
+    if (!p.alive || !p.ready || this.state !== 'playing') return;
     const key = this.currentWeaponKey(p);
     const w = WEAPONS[key];
     if (w.kind !== 'hit' || !this.rateOk(p, w)) return;
@@ -401,7 +414,7 @@ class Room {
     const totals = new Map();
     for (const h of hits) {
       const target = this.players.get(h && h.id);
-      if (!target || target === p || !target.alive) continue;
+      if (!target || target === p || !target.alive || !target.ready) continue;
       if (this.cfg.teams && target.team === p.team) continue;
       const i = Number.isInteger(h.i) ? h.i : -1;
       const dir = dirs[i];
@@ -421,7 +434,7 @@ class Room {
   }
 
   onRocket(p, m) {
-    if (!p.alive || this.state !== 'playing' || p.wslot !== 0 || p.weapon !== 'launcher') return;
+    if (!p.alive || !p.ready || this.state !== 'playing' || p.wslot !== 0 || p.weapon !== 'launcher') return;
     const w = WEAPONS.launcher;
     if (!this.rateOk(p, w) || !this.useAmmo(p, 0)) return;
     const d = normDir(m.d);
@@ -433,11 +446,16 @@ class Room {
   }
 
   onNade(p, m) {
-    if (!p.alive || this.state !== 'playing' || p.nades <= 0) return;
+    if (!p.alive || !p.ready || this.state !== 'playing' || p.nades <= 0) return;
     if (now() - (p.lastNade || 0) < 600) return;
     const d = normDir(m.d);
     if (!d) return;
+    this.throwNade(p, d);
+  }
+
+  throwNade(p, d) {
     p.lastNade = now();
+    p.lastAttack = now();
     p.nades--;
     if (p.spawnAt) p.spawnAt = 0;
     this.send(p, { t: 'inv', nades: p.nades });
@@ -447,9 +465,10 @@ class Room {
   }
 
   onMelee(p, m) {
-    if (!p.alive || this.state !== 'playing') return;
+    if (!p.alive || !p.ready || this.state !== 'playing') return;
     if (now() - (p.lastMelee || 0) < MELEE.rate * 0.8) return;
     p.lastMelee = now();
+    p.lastAttack = now();
     this.broadcast({ t: 'fx', id: p.id, w: 'melee', e: [] }, p);
     const target = this.players.get(m.id);
     if (!target || !target.alive || target === p) return;
@@ -481,10 +500,13 @@ class Room {
     if (t >= this.endsAt) { this.endRound(); return; }
 
     for (const p of this.players.values()) {
-      if (!p.alive) continue;
+      if (!p.alive) { p.hidden = false; continue; }
       if (p.hp < PLAYER.maxHp && t - p.lastDamage > REGEN_DELAY * 1000) {
         p.hp = Math.min(PLAYER.maxHp, p.hp + REGEN_RATE * dt);
       }
+      // concealed inside a bush/grass/steam, unless they attacked a moment ago
+      p.hideIdx = hideAt(this.map.hides, p.x, p.y, p.z);
+      p.hidden = p.hideIdx >= 0 && t - (p.lastAttack || 0) > HIDE_REVEAL * 1000;
     }
 
     for (const p of this.players.values()) if (p.bot) this.botThink(p, dt);
@@ -563,7 +585,7 @@ class Room {
         continue;
       }
       for (const p of this.players.values()) {
-        if (!p.alive || p.bot) continue;
+        if (!p.alive || p.bot || !p.ready) continue;
         if (Math.hypot(p.x - pk.x, p.z - pk.z) > 1.4 || Math.abs(p.y - pk.y) > 2) continue;
         if (pk.kind === 'nade') {
           if (p.nades >= GRENADE.max) continue;
@@ -596,7 +618,7 @@ class Room {
     const present = [false, false];
     const inZone = [];
     for (const p of this.players.values()) {
-      if (!p.alive || p.team < 0) continue;
+      if (!p.alive || p.team < 0 || !p.ready) continue;
       if (Math.hypot(p.x - hx, p.z - hz) <= 4 && p.y >= hy - 1 && p.y <= hy + 3) {
         present[p.team] = true;
         inZone.push(p);
@@ -648,7 +670,8 @@ class Room {
     const pl = [];
     for (const p of this.players.values()) {
       pl.push([p.id, r2(p.x), r2(p.y), r2(p.z), r2(p.yaw), r2(p.pitch), Math.ceil(p.hp), p.alive ? 1 : 0, p.wslot,
-        Math.round(p.shield), this.protectedNow(p) ? 1 : 0, now() < p.goldenUntil ? 1 : 0]);
+        Math.round(p.shield), this.protectedNow(p) ? 1 : 0, now() < p.goldenUntil ? 1 : 0,
+        p.ready ? 1 : 0, p.hidden ? 1 : 0]);
     }
     const pr = this.projectiles.map(q => [q.id, q.type, r2(q.x), r2(q.y), r2(q.z)]);
     const pk = this.pickups.map(q => (q.active ? 1 : 0));
@@ -676,23 +699,26 @@ class Room {
       if (this.state === 'playing' && t - b.deadAt > RESPAWN_TIME * 1000) this.spawn(b);
       return;
     }
-    if (!b.ai) b.ai = { target: null, retarget: 0, wp: null, stuck: 0, lx: b.x, lz: b.z, strafe: 1, strafeAt: 0, react: 0, nextShot: 0, reloadUntil: 0, seen: false };
+    if (!b.ai) b.ai = { target: null, retarget: 0, wp: null, stuck: 0, lx: b.x, lz: b.z, strafe: 1, strafeAt: 0, react: 0, nextShot: 0, reloadUntil: 0, seen: false, nadeAt: t + 3000, retreat: false };
     const ai = b.ai;
+    const D = this.diff;
     const boxes = this.map.boxes;
     const eye = [b.x, b.y + PLAYER.eye, b.z];
 
     if (t >= ai.retarget) {
       ai.retarget = t + 250;
-      let best = null, bestD = 70;
+      let best = null, bestD = D.sight;
       for (const o of this.players.values()) {
-        if (o === b || !o.alive || (this.cfg.teams && o.team === b.team)) continue;
+        // players still on the "click to play" screen are left alone
+        if (o === b || !o.alive || !o.ready || (this.cfg.teams && o.team === b.team)) continue;
         const d = dist3(eye, [o.x, o.y + 1, o.z]);
+        if (o.hidden && d > D.seeHidden) continue; // can't spot a spud in a bush unless it's close
         if (d < bestD && lineOfSight(eye, [o.x, o.y + HITBOX.bodyY, o.z], boxes)) { best = o; bestD = d; }
       }
       const prev = ai.target;
       ai.target = best ? best.id : null;
       ai.seen = !!best;
-      if (best && prev !== best.id) ai.react = t + rand(350, 700) / b.skill * 0.5;
+      if (best && prev !== best.id) ai.react = t + rand(D.react[0], D.react[1]);
     }
 
     const w = WEAPONS[b.weapon];
@@ -707,32 +733,41 @@ class Room {
       let diff = wantYaw - b.yaw;
       while (diff > Math.PI) diff -= Math.PI * 2;
       while (diff < -Math.PI) diff += Math.PI * 2;
-      b.yaw += diff * Math.min(1, dt * 8);
-      b.pitch += (wantPitch - b.pitch) * Math.min(1, dt * 8);
+      b.yaw += diff * Math.min(1, dt * D.turn);
+      b.pitch += (wantPitch - b.pitch) * Math.min(1, dt * D.turn);
 
       if (t >= ai.strafeAt) { ai.strafe = Math.random() < 0.5 ? -1 : 1; ai.strafeAt = t + rand(500, 1400); }
       const pref = { shotgun: 6, smg: 11, rifle: 16, dmr: 24 }[b.weapon] || 15;
       const fx = -Math.sin(b.yaw), fz = -Math.cos(b.yaw);
       const rx = Math.cos(b.yaw), rz = -Math.sin(b.yaw);
       const approach = hd > pref + 3 ? 1 : hd < pref - 3 ? -0.6 : 0;
-      moveX = fx * approach + rx * ai.strafe * 0.8;
-      moveZ = fz * approach + rz * ai.strafe * 0.8;
+      moveX = fx * approach + rx * ai.strafe * D.strafe;
+      moveZ = fz * approach + rz * ai.strafe * D.strafe;
+
+      // lob a Hot Potato at targets in grenade range (hard and expert bots like doing this)
+      if (D.nade > 0 && b.nades > 0 && hd > 7 && hd < 20 && t >= ai.nadeAt && t >= ai.react && Math.random() < D.nade * dt * 3) {
+        ai.nadeAt = t + rand(5000, 9000);
+        this.throwNade(b, botNadeDir(b.yaw, hd, target.y - b.y));
+      }
 
       if (t >= ai.reloadUntil && b.botMag <= 0) { ai.reloadUntil = t + w.reload * 1000; b.botMag = w.mag; }
       const canShoot = t >= ai.react && t >= ai.nextShot && t >= ai.reloadUntil && Math.abs(diff) < 0.2 && this.state === 'playing';
       if (canShoot && hd < (b.weapon === 'shotgun' ? 18 : 60)) {
         ai.nextShot = t + w.rate * (w.auto ? 1 : rand(1.2, 2));
         b.botMag--;
+        b.lastAttack = t;
         if (b.spawnAt) b.spawnAt = 0;
         const d = dist3(eye, [target.x, target.y + 1, target.z]);
-        const tMoving = 1;
-        const acc = clamp((0.7 - d * 0.012) * b.skill * tMoving, 0.06, 0.6);
+        // moving targets are harder to hit; a hidden target in a bush even more so
+        const tSpeed = Math.hypot(target.vx || 0, target.vz || 0);
+        const tMoving = target.bot ? (tSpeed > 1 ? 0.85 : 1) : 1;
+        const acc = clamp((0.7 - d * 0.012) * b.skill * tMoving * (target.hidden ? 0.6 : 1), 0.04, D.accMax);
         let dmg = 0, head = false;
         const ends = [];
         for (let i = 0; i < w.pellets; i++) {
           const hit = Math.random() < acc;
           if (hit) {
-            const hd2 = Math.random() < 0.12 * b.skill;
+            const hd2 = Math.random() < D.hs;
             head = head || hd2;
             dmg += shotDamage(w, d, hd2);
             if (ends.length < 3) ends.push([target.x, target.y + 0.8, target.z]);
@@ -744,9 +779,25 @@ class Room {
         if (dmg > 0) this.damage(target, dmg, b, b.weapon, head, eye);
       }
     } else {
-      // wander between waypoints
+      // smart bots duck into the nearest bush to heal when hurt, otherwise wander between waypoints
       const wps = this.map.waypoints;
-      if (!ai.wp || Math.hypot(ai.wp[0] - b.x, ai.wp[2] - b.z) < 2) ai.wp = wps[Math.floor(Math.random() * wps.length)];
+      const hides = this.map.hides;
+      if (D.retreat && b.hp < 45 && !ai.retreat && hides.length) {
+        let near = null, nd = Infinity;
+        for (const h of hides) { const d = Math.hypot(h.x - b.x, h.z - b.z); if (d < nd) { nd = d; near = h; } }
+        if (near && nd < 30) { ai.wp = [near.x, near.y, near.z]; ai.retreat = true; }
+      }
+      if (ai.retreat && b.hp >= PLAYER.maxHp - 1) { ai.retreat = false; ai.wp = null; }
+      const atWp = ai.wp && Math.hypot(ai.wp[0] - b.x, ai.wp[2] - b.z) < (ai.retreat ? 0.6 : 2);
+      if (ai.retreat && atWp) {
+        // sit tight in the bush and keep looking around
+        b.yaw += dt * 0.6;
+        b.pitch *= 0.9;
+        b.vx *= 0.8; b.vz *= 0.8;
+        moveBody(b, dt, boxes, PLAYER);
+        return;
+      }
+      if (!ai.wp || atWp) ai.wp = wps[Math.floor(Math.random() * wps.length)];
       const dx = ai.wp[0] - b.x, dz = ai.wp[2] - b.z;
       const wantYaw = Math.atan2(-dx, -dz);
       let diff = wantYaw - b.yaw;
@@ -779,6 +830,20 @@ class Room {
   }
 }
 
+// Direction for a bot's grenade so it lands near a target `dist` metres ahead (dy = target height difference).
+function botNadeDir(yaw, dist, dy) {
+  const s = GRENADE.speed, g = 22;
+  let best = 0.3, bestErr = Infinity;
+  for (let a = 0.05; a <= 0.95; a += 0.05) {
+    const vx = Math.cos(a) * s, vy = Math.sin(a) * s + 3;
+    const tFlight = (vy + Math.sqrt(Math.max(0, vy * vy - 2 * g * (dy || 0)))) / g;
+    const err = Math.abs(vx * tFlight - dist * 0.92);
+    if (err < bestErr) { bestErr = err; best = a; }
+  }
+  const spread = rand(-0.06, 0.06);
+  return [-Math.sin(yaw + spread) * Math.cos(best), Math.sin(best), -Math.cos(yaw + spread) * Math.cos(best)];
+}
+
 function normDir(d) {
   if (!Array.isArray(d) || d.length !== 3 || !d.every(isNum)) return null;
   const l = Math.hypot(d[0], d[1], d[2]);
@@ -796,6 +861,7 @@ function makePlayer(ws, m) {
     pendingWeapon: PRIMARIES.includes(m.weapon) ? m.weapon : 'rifle',
     team: -1, x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, onGround: false, yaw: 0, pitch: 0,
     hp: 0, shield: 0, alive: false, deadAt: 0, spawnAt: 0, lastDamage: 0, lastShot: 0,
+    ready: false, hidden: false, hideIdx: -1, lastAttack: 0, // ready: has clicked "play" since joining
     kills: 0, deaths: 0, streak: 0, score: 0, nades: 0, wslot: 0, hotfriesUntil: 0, goldenUntil: 0, ping: 0,
   };
 }
@@ -831,6 +897,7 @@ wss.on('connection', ws => {
       const mode = MODES[m.mode] ? m.mode : 'ffa';
       const fail = msg => { ws.send(JSON.stringify({ t: 'err', m: msg })); room = null; };
       const mapChoice = Number.isInteger(m.map) && m.map >= 0 && m.map < MAPS.length ? m.map : -1;
+      const difficulty = DIFFICULTY[m.difficulty] ? m.difficulty : 'normal';
       const name = m.room ?? m.code; // "code" kept for older clients
       if (name) {
         if (!validRoomName(name)) return fail('Room names use 2–24 letters, numbers, - or _');
@@ -838,18 +905,19 @@ wss.on('connection', ws => {
         if (!room) {
           // share links and "Create" make the room on first use; the Join box only joins existing rooms
           if (!m.create) return fail(`Room "${name}" not found. Check the name, or create it.`);
-          room = new Room(name, mode, false, m.bots === true, mapChoice); // friends' rooms: no bots unless asked for
+          room = new Room(name, mode, false, m.bots === true, mapChoice, difficulty); // friends' rooms: no bots unless asked for
           rooms.set(roomKey(name), room);
         }
         if (room.humans().length >= MAX_PLAYERS) return fail('Room is full');
       } else if (m.create) {
-        room = new Room(makeCode(), mode, false, m.bots === true, mapChoice);
+        room = new Room(makeCode(), mode, false, m.bots === true, mapChoice, difficulty);
         rooms.set(roomKey(room.code), room);
       } else {
+        // quick play: a public room with the same mode, map choice and bot difficulty
         room = [...rooms.values()].find(r => r.isPublic && r.mode === mode && r.humans().length < MAX_PLAYERS
-          && (mapChoice < 0 || r.mapChoice === mapChoice));
+          && r.difficulty === difficulty && (mapChoice < 0 || r.mapChoice === mapChoice));
         if (!room) {
-          room = new Room(makeCode(), mode, true, true, mapChoice);
+          room = new Room(makeCode(), mode, true, true, mapChoice, difficulty);
           rooms.set(roomKey(room.code), room);
         }
       }
@@ -859,6 +927,7 @@ wss.on('connection', ws => {
       room.balanceBots();
       room.send(player, {
         t: 'welcome', id: player.id, code: room.code, mode: room.mode, map: room.mapIndex, pub: room.isPublic, rotate: room.mapChoice < 0,
+        bots: room.botsEnabled, difficulty: room.difficulty,
         players: [...room.players.values()].map(p => room.info(p)), ends: room.endsAt - now(), state: room.state,
       });
       if (room.state === 'playing') room.spawn(player);
@@ -873,6 +942,14 @@ wss.on('connection', ws => {
       case 'nade': room.onNade(player, m); break;
       case 'melee': room.onMelee(player, m); break;
       case 'respawn': room.onRespawn(player, m); break;
+      case 'ready':
+        // the player clicked/tapped "play": from now on they can fight and be fought
+        if (!player.ready) {
+          player.ready = true;
+          if (player.alive) { player.spawnAt = now(); player.lastSt = now(); }
+          room.broadcast({ t: 'ready', id: player.id });
+        }
+        break;
       case 'loadout':
         if (PRIMARIES.includes(m.w)) player.pendingWeapon = m.w;
         break;

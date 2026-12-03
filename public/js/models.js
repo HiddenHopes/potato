@@ -164,6 +164,13 @@ const TEX_BUILDERS = {
 };
 const TEX_SCALE = { [MAT.GRASS]: 6, [MAT.CONCRETE]: 4, [MAT.DIRT]: 3, [MAT.SAND]: 6, [MAT.SNOW]: 6, [MAT.COBBLE]: 1.6, [MAT.ROCK]: 3 };
 
+// How bumpy each map material looks (bump mapping from its own texture)
+const BUMP = {
+  [MAT.GRASS]: 1.2, [MAT.CRATE]: 2, [MAT.HAY]: 2.5, [MAT.STONE]: 3, [MAT.METAL]: 0.6, [MAT.ROOF]: 1.5, [MAT.PLANK]: 1.8,
+  [MAT.SACK]: 2.5, [MAT.CONCRETE]: 1.2, [MAT.DIRT]: 2.5, [MAT.HAZARD]: 0.5, [MAT.DARK]: 1, [MAT.CONTAINER_R]: 1.5,
+  [MAT.CONTAINER_B]: 1.5, [MAT.BRICK]: 3, [MAT.COBBLE]: 3, [MAT.SAND]: 1.5, [MAT.ROCK]: 3, [MAT.SNOW]: 0.8, [MAT.ICE]: 0.4, [MAT.CACTUS]: 1.5,
+};
+
 let matCache = null;
 export function mapMaterials() {
   if (matCache) return matCache;
@@ -171,13 +178,63 @@ export function mapMaterials() {
   for (const k of Object.keys(TEX_BUILDERS)) {
     const id = Number(k);
     seed = 1000 + id * 77;
-    const map = canvasTex(128, TEX_BUILDERS[k]);
-    const metal = [MAT.METAL, MAT.CONTAINER_B, MAT.CONTAINER_R].includes(id) ? 0.3 : 0;
-    const rough = id === MAT.ICE ? 0.18 : id === MAT.METAL ? 0.55 : 0.9;
-    matCache[k] = std(0xffffff, rough, id === MAT.ICE ? 0.1 : metal, { map });
+    const map = canvasTex(256, (g, s) => { g.scale(2, 2); TEX_BUILDERS[k](g, 128); });
+    const metal = [MAT.METAL, MAT.CONTAINER_B, MAT.CONTAINER_R].includes(id) ? 0.55 : 0;
+    const rough = id === MAT.ICE ? 0.12 : id === MAT.METAL ? 0.4 : [MAT.CONTAINER_B, MAT.CONTAINER_R, MAT.HAZARD].includes(id) ? 0.55 : 0.88;
+    const extra = { map, bumpMap: map, bumpScale: BUMP[id] ?? 1, vertexColors: true };
+    if (id === MAT.ICE) {
+      matCache[k] = new THREE.MeshPhysicalMaterial({ color: 0xffffff, roughness: rough, metalness: 0, clearcoat: 1, clearcoatRoughness: 0.08, ...extra });
+    } else {
+      matCache[k] = std(0xffffff, rough, metal, extra);
+    }
     matCache[k].userData.keep = true;
   }
   return matCache;
+}
+
+// ---------------------------------------------------------------- rounded boxes
+// A box with bevelled (rounded) edges that catch the light, plus optional tiled UVs
+// (uvScale metres per texture repeat) and baked ambient occlusion in vertex colours.
+// Built from a 3x3x3 subdivided box: the outer ring of each face becomes the bevel.
+export function roundedBox(w, h, d, r = 0.05, uvScale = 0, ao = 0) {
+  r = Math.max(0.001, Math.min(r, w / 2 - 0.001, h / 2 - 0.001, d / 2 - 0.001));
+  const g = new THREE.BoxGeometry(w, h, d, 3, 3, 3);
+  const pos = g.attributes.position, nor = g.attributes.normal, uv = g.attributes.uv;
+  const half = [w / 2, h / 2, d / 2];
+  const remap = (v, hh) => (Math.abs(Math.abs(v) - hh) < hh * 1e-4 + 1e-7 ? v : Math.sign(v) * (hh - r));
+  const colors = new Float32Array(pos.count * 3);
+  const p = new THREE.Vector3(), inner = new THREE.Vector3(), delta = new THREE.Vector3();
+  const per = pos.count / 6;
+  for (let i = 0; i < pos.count; i++) {
+    p.set(remap(pos.getX(i), half[0]), remap(pos.getY(i), half[1]), remap(pos.getZ(i), half[2]));
+    const face = Math.floor(i / per); // px, nx, py, ny, pz, nz
+    if (uvScale) {
+      const [x, y, z] = [p.x, p.y, p.z];
+      const [hx, hy, hz] = half;
+      const U = [hz - z, z + hz, x + hx, x + hx, x + hx, hx - x][face];
+      const V = [y + hy, y + hy, hz - z, z + hz, y + hy, y + hy][face];
+      uv.setXY(i, U / uvScale, V / uvScale);
+    }
+    // fake ambient occlusion: darker towards the ground and on the underside
+    let c = 1;
+    if (ao) c = 0.58 + 0.42 * THREE.MathUtils.smoothstep(p.y + half[1], 0, 1.5);
+    if (face === 3) c *= 0.7;
+    colors[i * 3] = colors[i * 3 + 1] = colors[i * 3 + 2] = c;
+    inner.set(
+      THREE.MathUtils.clamp(p.x, -half[0] + r, half[0] - r),
+      THREE.MathUtils.clamp(p.y, -half[1] + r, half[1] - r),
+      THREE.MathUtils.clamp(p.z, -half[2] + r, half[2] - r));
+    delta.subVectors(p, inner);
+    const len = delta.length();
+    if (len > 1e-7) {
+      delta.divideScalar(len);
+      p.copy(inner).addScaledVector(delta, r);
+      nor.setXYZ(i, delta.x, delta.y, delta.z);
+    }
+    pos.setXYZ(i, p.x, p.y, p.z);
+  }
+  g.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  return g;
 }
 
 // ---------------------------------------------------------------- sky and scenery
@@ -379,6 +436,8 @@ export function tiledBox(w, h, d, scale = 2) {
       uv.setXY(i, uv.getX(i) * dims[f][0] / scale, uv.getY(i) * dims[f][1] / scale);
     }
   }
+  const c = new Float32Array(g.attributes.position.count * 3).fill(1);
+  g.setAttribute('color', new THREE.BufferAttribute(c, 3));
   return g;
 }
 
@@ -387,13 +446,127 @@ export function buildMapMeshes(map) {
   const group = new THREE.Group();
   for (const b of map.boxes) {
     const w = b[3] - b[0], h = b[4] - b[1], d = b[5] - b[2];
-    const mesh = new THREE.Mesh(tiledBox(w, h, d, TEX_SCALE[b[6]] || 2), mats[b[6]]);
+    const big = w * d > 400 || b[1] < -0.5; // floors and huge slabs stay sharp-edged
+    const minDim = Math.min(w, h, d);
+    const geo = big
+      ? tiledBox(w, h, d, TEX_SCALE[b[6]] || 2)
+      : roundedBox(w, h, d, Math.min(0.07, minDim * 0.18), TEX_SCALE[b[6]] || 2, b[1] < 0.3 ? 1 : 0);
+    const mesh = new THREE.Mesh(geo, mats[b[6]]);
     mesh.position.set((b[0] + b[3]) / 2, (b[1] + b[4]) / 2, (b[2] + b[5]) / 2);
     mesh.castShadow = w * h * d < 4000;
     mesh.receiveShadow = true;
     group.add(mesh);
   }
   return group;
+}
+
+// ---------------------------------------------------------------- environment lighting
+// A tiny scene (sky gradient, ground and a bright sun) that the renderer turns into an
+// environment map, so shiny things (fruit skins, gun metal, ice) reflect the sky.
+export function buildEnvScene(top, horizon, ground, sunDir) {
+  const s = new THREE.Scene();
+  const mat = new THREE.ShaderMaterial({
+    side: THREE.BackSide, depthWrite: false,
+    uniforms: {
+      top: { value: new THREE.Color(top) }, horizon: { value: new THREE.Color(horizon) },
+      ground: { value: new THREE.Color(ground) }, sunDir: { value: sunDir.clone().normalize() },
+    },
+    vertexShader: 'varying vec3 vDir; void main(){ vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
+    fragmentShader: `uniform vec3 top; uniform vec3 horizon; uniform vec3 ground; uniform vec3 sunDir; varying vec3 vDir;
+      void main(){
+        vec3 d = normalize(vDir);
+        vec3 col = d.y > 0.0 ? mix(horizon, top, pow(d.y, 0.5)) : mix(horizon, ground * 0.7, pow(-d.y, 0.35));
+        float s = max(dot(d, sunDir), 0.0);
+        col += vec3(1.0, 0.95, 0.85) * (pow(s, 200.0) * 18.0 + pow(s, 8.0) * 0.5);
+        gl_FragColor = vec4(col, 1.0);
+      }`,
+  });
+  s.add(new THREE.Mesh(new THREE.SphereGeometry(10, 48, 24), mat));
+  return s;
+}
+
+// Turns buildEnvScene into a lighting texture for this renderer.
+export function makeEnvMap(renderer, top, horizon, ground, sunDir) {
+  const pm = new THREE.PMREMGenerator(renderer);
+  const s = buildEnvScene(top, horizon, ground, sunDir);
+  const rt = pm.fromScene(s, 0.02);
+  s.traverse(o => { o.geometry?.dispose(); o.material?.dispose(); });
+  pm.dispose();
+  return rt;
+}
+
+// ---------------------------------------------------------------- soft sprite textures
+const spriteCache = {};
+// Round soft-edged dot, white (tint it with the material colour)
+export function softTexture() {
+  if (spriteCache.soft) return spriteCache.soft;
+  const t = canvasTex(64, (g, s) => {
+    const gr = g.createRadialGradient(s / 2, s / 2, 0, s / 2, s / 2, s / 2);
+    gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.4, 'rgba(255,255,255,0.55)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = gr; g.fillRect(0, 0, s, s);
+  }, false);
+  t.colorSpace = THREE.NoColorSpace;
+  return (spriteCache.soft = t);
+}
+// Billowy puff for smoke and steam
+export function puffTexture() {
+  if (spriteCache.puff) return spriteCache.puff;
+  seed = 9191;
+  const t = canvasTex(128, (g, s) => {
+    for (let i = 0; i < 14; i++) {
+      const x = s / 2 + (rnd() - 0.5) * s * 0.4, y = s / 2 + (rnd() - 0.5) * s * 0.4, r = s * (0.18 + rnd() * 0.16);
+      const gr = g.createRadialGradient(x, y, 0, x, y, r);
+      gr.addColorStop(0, 'rgba(255,255,255,0.5)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+      g.fillStyle = gr; g.beginPath(); g.arc(x, y, r, 0, 7); g.fill();
+    }
+  }, false);
+  t.colorSpace = THREE.NoColorSpace;
+  return (spriteCache.puff = t);
+}
+// Star-shaped flash for muzzle flashes and explosions
+export function flashTexture() {
+  if (spriteCache.flash) return spriteCache.flash;
+  const t = canvasTex(128, (g, s) => {
+    const c = s / 2;
+    const gr = g.createRadialGradient(c, c, 0, c, c, c);
+    gr.addColorStop(0, 'rgba(255,255,240,1)'); gr.addColorStop(0.25, 'rgba(255,210,110,0.9)'); gr.addColorStop(0.6, 'rgba(255,120,30,0.35)'); gr.addColorStop(1, 'rgba(255,80,0,0)');
+    g.fillStyle = gr;
+    g.beginPath();
+    for (let i = 0; i < 16; i++) {
+      const a = (i / 16) * Math.PI * 2, r = i % 2 ? c * 0.38 : c * 0.98;
+      i ? g.lineTo(c + Math.cos(a) * r, c + Math.sin(a) * r) : g.moveTo(c + Math.cos(a) * r, c + Math.sin(a) * r);
+    }
+    g.fill();
+    g.globalCompositeOperation = 'lighter';
+    g.beginPath(); g.arc(c, c, c * 0.45, 0, 7); g.fill();
+  }, false);
+  t.colorSpace = THREE.NoColorSpace;
+  return (spriteCache.flash = t);
+}
+// Irregular juice splat for the ground (white, tinted by material colour)
+export function splatTexture(n = 0) {
+  const key = 'splat' + n;
+  if (spriteCache[key]) return spriteCache[key];
+  seed = 3030 + n * 17;
+  const t = canvasTex(128, (g, s) => {
+    const c = s / 2;
+    g.fillStyle = '#fff';
+    g.beginPath();
+    const pts = 22;
+    for (let i = 0; i <= pts; i++) {
+      const a = (i / pts) * Math.PI * 2, r = c * (0.45 + rnd() * 0.25);
+      i ? g.lineTo(c + Math.cos(a) * r, c + Math.sin(a) * r) : g.moveTo(c + Math.cos(a) * r, c + Math.sin(a) * r);
+    }
+    g.fill();
+    for (let i = 0; i < 14; i++) {
+      const a = rnd() * Math.PI * 2, d = c * (0.55 + rnd() * 0.38), r = 2 + rnd() * 7;
+      g.beginPath(); g.arc(c + Math.cos(a) * d, c + Math.sin(a) * d, r, 0, 7); g.fill();
+    }
+    // a lighter wet highlight
+    g.fillStyle = 'rgba(255,255,255,0.0)';
+  }, false);
+  t.colorSpace = THREE.NoColorSpace;
+  return (spriteCache[key] = t);
 }
 
 // ---------------------------------------------------------------- potato
@@ -625,15 +798,34 @@ function skinMat(hex, style = 'speckle', rough = 0.6) {
       default: dots(1400, 2, 0.12);
     }
   }, false);
-  const m = std(0xffffff, rough, 0, { map });
+  // physically based skin: glossy produce gets a clear coat, fuzzy produce a soft sheen,
+  // and bumpy produce (potato eyes, citrus dimples, pineapple scales) a bump map
+  const look = SKIN_LOOK[kind] || SKIN_LOOK.default;
+  const m = new THREE.MeshPhysicalMaterial({
+    color: 0xffffff, map, roughness: rough, metalness: 0,
+    bumpMap: map, bumpScale: look.bump,
+    clearcoat: look.coat, clearcoatRoughness: look.coatRough ?? 0.15,
+    sheen: look.sheen || 0, sheenRoughness: 0.6, sheenColor: new THREE.Color(hex).offsetHSL(0, -0.2, 0.25),
+  });
   m.userData.keep = true;
   skinCache.set(key, m);
   return m;
 }
+const SKIN_LOOK = {
+  potato: { bump: 2.2, coat: 0.05 }, gloss: { bump: 0.25, coat: 1, coatRough: 0.08 }, lines: { bump: 0.6, coat: 0.45 },
+  stripes: { bump: 0.4, coat: 0.6 }, rings: { bump: 1.4, coat: 0.15 }, seeds: { bump: 1.6, coat: 0.7 },
+  dimple: { bump: 1.8, coat: 0.35 }, diamond: { bump: 3, coat: 0.1 }, fiber: { bump: 3, coat: 0, sheen: 1 },
+  bumps: { bump: 2.6, coat: 0.1 }, veins: { bump: 1.2, coat: 0.25 }, mottled: { bump: 0.5, coat: 0.6 },
+  grad: { bump: 0.4, coat: 0.5, sheen: 0.3 }, speckle: { bump: 0.8, coat: 0.25, sheen: 0.4 }, default: { bump: 0.8, coat: 0.2 },
+};
 
 const leafCache = new Map();
 const leafMat = hex => {
-  if (!leafCache.has(hex)) { const m = std(hex, 0.75, 0, { side: THREE.DoubleSide }); m.userData.keep = true; leafCache.set(hex, m); }
+  if (!leafCache.has(hex)) {
+    const m = new THREE.MeshPhysicalMaterial({ color: hex, roughness: 0.6, side: THREE.DoubleSide, sheen: 0.5, sheenRoughness: 0.5, sheenColor: new THREE.Color(hex).offsetHSL(0, 0, 0.2), clearcoat: 0.2 });
+    m.userData.keep = true;
+    leafCache.set(hex, m);
+  }
   return leafCache.get(hex);
 };
 const LEAF = '#4f9a3a', DARK_LEAF = '#2f6f2a', STEM = '#6b4a26';
@@ -1023,35 +1215,75 @@ export function buildCharacter({ char = 'potato', color = 0, hat = 'none', team 
     if (!skip) box.expandByObject(o);
   });
   const size = box.getSize(new THREE.Vector3());
-  const k = Math.min(1.45 / size.y, 1.12 / Math.max(size.x, size.z));
+  // slightly shorter than the hitbox so the little feet fit underneath
+  const k = Math.min(1.36 / size.y, 1.12 / Math.max(size.x, size.z));
   body.scale.setScalar(k);
   const ctr = box.getCenter(new THREE.Vector3());
-  body.position.set(-ctr.x * k, -box.min.y * k + 0.02, -ctr.z * k);
+  body.position.set(-ctr.x * k, -box.min.y * k + 0.11, -ctr.z * k);
   wobble.updateMatrixWorld(true);
 
-  // face on the front of the core
+  // face on the front of the core: glossy eyes with irises, highlights and lids that blink
   const cb = new THREE.Box3().setFromObject(core);
   const eyeY = cb.min.y + (cb.max.y - cb.min.y) * (face.eye ?? 0.68);
   const mouthY = cb.min.y + (cb.max.y - cb.min.y) * (face.mouth ?? 0.52);
-  const white = faceMats.white, black = faceMats.black;
+  const eyes = [], brows = [];
   for (const s of [-1, 1]) {
     const z = frontZ(core, s * 0.15, eyeY, -0.4);
-    const eye = new THREE.Mesh(faceGeo.eye, white);
+    const eye = new THREE.Group();
     eye.position.set(s * 0.15, eyeY, z + 0.05);
-    const pupil = new THREE.Mesh(faceGeo.pupil, black);
-    pupil.position.set(0, 0, -0.08);
-    eye.add(pupil);
+    eye.add(new THREE.Mesh(faceGeo.eye, faceMats.white));
+    const iris = new THREE.Mesh(faceGeo.iris, faceMats.iris);
+    iris.position.set(0, 0, -0.072);
+    const pupil = new THREE.Mesh(faceGeo.pupil, faceMats.black);
+    pupil.position.set(0, 0, -0.093);
+    const shine = new THREE.Mesh(faceGeo.shine, faceMats.shine);
+    shine.position.set(0.025, 0.03, -0.108);
+    eye.add(iris, pupil, shine);
+    // eyelid: a skin-coloured cap that closes over the eye when blinking
+    const lid = new THREE.Mesh(faceGeo.lid, lidMat(hex));
+    lid.rotation.x = -Math.PI / 2;
+    lid.visible = false;
+    eye.add(lid);
+    eye.userData.lid = lid;
     wobble.add(eye);
+    eyes.push(eye);
     const brow = new THREE.Mesh(faceGeo.brow, faceMats.brow);
-    brow.position.set(s * 0.15, eyeY + 0.14, z - 0.02);
+    brow.position.set(s * 0.15, eyeY + 0.145, z - 0.02);
     brow.rotation.z = s * -0.15;
+    brow.userData.side = s;
     wobble.add(brow);
+    brows.push(brow);
+    // rosy cheeks
+    const cz = frontZ(core, s * 0.27, mouthY + 0.04, -0.4);
+    const cheek = new THREE.Mesh(faceGeo.cheek, faceMats.cheek);
+    cheek.position.set(s * 0.27, mouthY + 0.04, cz - 0.004);
+    cheek.rotation.y = Math.PI + s * 0.45;
+    wobble.add(cheek);
   }
   const mz = frontZ(core, 0, mouthY, -0.45);
   const mouth = new THREE.Mesh(faceGeo.mouth, faceMats.mouth);
   mouth.position.set(0, mouthY, mz + 0.005);
   mouth.rotation.set(0.25, 0, Math.PI);
   wobble.add(mouth);
+  const tongue = new THREE.Mesh(faceGeo.tongue, faceMats.tongue);
+  tongue.position.set(0, mouthY - 0.05, mz + 0.012);
+  tongue.rotation.set(0.25, Math.PI, 0);
+  wobble.add(tongue);
+
+  // little shoes that step while walking
+  const feet = [];
+  for (const s of [-1, 1]) {
+    const foot = new THREE.Group();
+    foot.position.set(s * 0.19, 0, 0);
+    const shoe = new THREE.Mesh(faceGeo.shoe, faceMats.shoe);
+    shoe.position.set(0, 0.075, -0.05);
+    shoe.castShadow = true;
+    const sole = new THREE.Mesh(faceGeo.sole, faceMats.sole);
+    sole.position.set(0, 0.018, -0.05);
+    foot.add(shoe, sole);
+    root.add(foot);
+    feet.push(foot);
+  }
 
   // team ring at the feet
   if (team >= 0) {
@@ -1073,18 +1305,120 @@ export function buildCharacter({ char = 'potato', color = 0, hat = 'none', team 
   const gunPivot = new THREE.Group();
   gunPivot.position.set(Math.max(0.32, halfW * 0.85), 0.75, -0.25);
   root.add(gunPivot);
-  root.userData = { body: wobble, gunPivot, gun: null, gunKey: null, char: id, hex };
+  // cartoon hands that hold the gun (they follow its pitch)
+  const handMat = lidMat(hex);
+  const hand = new THREE.Mesh(faceGeo.hand, handMat);
+  hand.position.set(0, -0.1, 0.03);
+  hand.castShadow = true;
+  const offHand = new THREE.Mesh(faceGeo.hand, handMat);
+  offHand.position.set(-0.05, -0.06, -0.26);
+  offHand.castShadow = true;
+  gunPivot.add(hand, offHand);
+  root.userData = {
+    body: wobble, gunPivot, gun: null, gunKey: null, char: id, hex, eyes, brows, feet, hands: [hand, offHand],
+    skin: core.isMesh ? core.material : core.children.find(c => c.isMesh)?.material,
+    seed: (variant * 7.31) % 10, step: 0, blinkAt: 0,
+  };
   return root;
 }
 
+// Per-frame life for a character: blinking, stepping feet, eyebrows bouncing.
+// speed: horizontal speed in m/s, t: time in ms, dt: seconds since the last frame.
+export function animateCharacter(root, t, dt, speed = 0) {
+  const u = root.userData;
+  if (!u.eyes) return;
+  // blink every few seconds (each character on its own rhythm)
+  const cycle = 3200 + u.seed * 260;
+  const ph = (t + u.seed * 1000) % cycle;
+  const close = ph < 140 ? Math.sin((ph / 140) * Math.PI) : 0;
+  for (const e of u.eyes) {
+    const lid = e.userData.lid;
+    lid.visible = close > 0.03;
+    lid.scale.y = 0.05 + close;
+    e.scale.y = 1 - close * 0.2;
+  }
+  // feet: a little walk cycle
+  const moving = Math.min(1, speed / 4);
+  u.step += dt * (4 + speed * 1.7) * (moving > 0.05 ? 1 : 0);
+  u.feet.forEach((f, i) => {
+    const s = Math.sin(u.step + i * Math.PI);
+    f.position.z = s * 0.13 * moving;
+    f.position.y = Math.max(0, Math.cos(u.step + i * Math.PI)) * 0.07 * moving;
+    f.rotation.x = -s * 0.35 * moving;
+  });
+}
+
+// See-through bubble shown around players who have joined but not started yet (they can't be hurt)
+export function buildBubble() {
+  const mat = new THREE.ShaderMaterial({
+    transparent: true, depthWrite: false,
+    uniforms: { color: { value: new THREE.Color(0x8fd8ff) }, time: { value: 0 } },
+    vertexShader: `varying vec3 vN; varying vec3 vV;
+      void main(){ vec4 mv = modelViewMatrix * vec4(position,1.0); vN = normalize(normalMatrix * normal); vV = normalize(-mv.xyz); gl_Position = projectionMatrix * mv; }`,
+    fragmentShader: `uniform vec3 color; uniform float time; varying vec3 vN; varying vec3 vV;
+      void main(){ float f = pow(1.0 - abs(dot(vN, vV)), 2.2); float shimmer = 0.5 + 0.5 * sin(time * 3.0 + vN.y * 8.0);
+        gl_FragColor = vec4(color + shimmer * 0.15, f * 0.85 + 0.06); }`,
+  });
+  const m = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 20), mat);
+  m.scale.set(0.95, 1.05, 0.95);
+  m.renderOrder = 4;
+  return m;
+}
+
 const faceGeo = {
-  eye: new THREE.SphereGeometry(0.11, 14, 10),
-  pupil: new THREE.SphereGeometry(0.055, 10, 8),
-  brow: new THREE.BoxGeometry(0.14, 0.03, 0.03),
-  mouth: new THREE.TorusGeometry(0.09, 0.022, 6, 14, Math.PI),
+  eye: new THREE.SphereGeometry(0.11, 20, 14),
+  iris: new THREE.SphereGeometry(0.058, 16, 12),
+  pupil: new THREE.SphereGeometry(0.034, 12, 10),
+  shine: new THREE.SphereGeometry(0.016, 8, 6),
+  lid: new THREE.SphereGeometry(0.14, 18, 10, 0, Math.PI * 2, 0, Math.PI / 2),
+  brow: roundedBox(0.15, 0.034, 0.034, 0.015),
+  mouth: new THREE.TorusGeometry(0.09, 0.022, 8, 18, Math.PI),
+  tongue: new THREE.CircleGeometry(0.035, 14),
+  cheek: new THREE.CircleGeometry(0.055, 18),
+  hand: new THREE.SphereGeometry(0.085, 16, 12),
+  shoe: new THREE.SphereGeometry(1, 18, 12).scale(0.12, 0.075, 0.18),
+  sole: new THREE.CylinderGeometry(0.115, 0.115, 0.03, 18).scale(1, 1, 1.5),
 };
-const faceMats = { white: std(0xffffff, 0.3), black: std(0x111111, 0.3), brow: std(0x3a2414), mouth: std(0x3a1a10) };
+const faceMats = {
+  white: new THREE.MeshPhysicalMaterial({ color: 0xffffff, roughness: 0.15, clearcoat: 1, clearcoatRoughness: 0.05 }),
+  iris: new THREE.MeshPhysicalMaterial({ color: 0x5a3a1e, roughness: 0.3, clearcoat: 1 }),
+  black: new THREE.MeshPhysicalMaterial({ color: 0x0a0a0a, roughness: 0.2, clearcoat: 1 }),
+  shine: new THREE.MeshBasicMaterial({ color: 0xffffff }),
+  brow: std(0x3a2414, 0.7),
+  mouth: std(0x3a1a10, 0.5),
+  tongue: std(0xe8606a, 0.5, 0, { side: THREE.DoubleSide }),
+  cheek: new THREE.MeshBasicMaterial({ color: 0xff6f7f, transparent: true, opacity: 0.35, depthWrite: false }),
+  shoe: new THREE.MeshPhysicalMaterial({ color: 0x8a3b22, roughness: 0.45, clearcoat: 0.6 }),
+  sole: std(0xf2ebdd, 0.8),
+};
 for (const m of Object.values(faceMats)) m.userData.keep = true;
+const lidCache = new Map();
+// Plain material in a slightly darker shade of the character colour (eyelids, hands)
+function lidMat(hex) {
+  if (!lidCache.has(hex)) {
+    const m = new THREE.MeshPhysicalMaterial({ color: shade(hex, -0.06), roughness: 0.55, clearcoat: 0.3 });
+    m.userData.keep = true;
+    lidCache.set(hex, m);
+  }
+  return lidCache.get(hex);
+}
+
+// The main skin material of a character (used for the chunks flying off in death effects).
+const charSkinCache = new Map();
+export function charSkin(char, colorIdx = 0) {
+  const id = BUILDERS[char] ? char : 'potato';
+  const hex = charColor(id, colorIdx);
+  const key = id + hex;
+  if (!charSkinCache.has(key)) {
+    const tmp = new THREE.Group();
+    const { core } = BUILDERS[id](tmp, hex, 0);
+    const mat = core.isMesh ? core.material : core.children.find(c => c.isMesh)?.material;
+    const shared = new Set(lumpCache.values());
+    tmp.traverse(o => { if (o.isMesh && !shared.has(o.geometry)) o.geometry.dispose(); });
+    charSkinCache.set(key, mat || skinMat(hex));
+  }
+  return charSkinCache.get(key);
+}
 
 // Kept for older callers: a potato is just one of the characters.
 export function buildPotato(opts = {}) { return buildCharacter({ ...opts, char: 'potato' }); }
@@ -1108,75 +1442,197 @@ export function setPotatoGun(potato, key) {
 }
 
 // ---------------------------------------------------------------- guns
+let gunMats = null;
+function getGunMats() {
+  if (gunMats) return gunMats;
+  seed = 5150;
+  const grain = canvasTex(128, (g, s) => {
+    g.fillStyle = '#8a5528'; g.fillRect(0, 0, s, s);
+    for (let i = 0; i < 70; i++) {
+      g.strokeStyle = `rgba(${50 + rnd() * 40},${25 + rnd() * 20},10,${0.15 + rnd() * 0.3})`;
+      g.lineWidth = 0.8 + rnd() * 1.6;
+      const y = rnd() * s;
+      g.beginPath(); g.moveTo(0, y);
+      for (let x = 0; x <= s; x += 16) g.lineTo(x, y + Math.sin(x * 0.05 + i) * 3);
+      g.stroke();
+    }
+  });
+  const knurl = canvasTex(64, (g, s) => {
+    g.fillStyle = '#2a2c30'; g.fillRect(0, 0, s, s);
+    g.strokeStyle = '#1a1b1e'; g.lineWidth = 1.5;
+    for (let i = -s; i < s * 2; i += 6) { g.beginPath(); g.moveTo(i, 0); g.lineTo(i + s, s); g.stroke(); g.beginPath(); g.moveTo(i, s); g.lineTo(i + s, 0); g.stroke(); }
+  });
+  knurl.repeat.set(2, 2);
+  gunMats = {
+    metal: new THREE.MeshPhysicalMaterial({ color: 0x2e3136, roughness: 0.32, metalness: 0.9, clearcoat: 0.3 }),
+    steel: new THREE.MeshPhysicalMaterial({ color: 0x6d737c, roughness: 0.25, metalness: 1 }),
+    poly: new THREE.MeshPhysicalMaterial({ color: 0x24262a, roughness: 0.62, metalness: 0.05, clearcoat: 0.15 }),
+    grip: new THREE.MeshStandardMaterial({ color: 0xffffff, map: knurl, bumpMap: knurl, bumpScale: 2, roughness: 0.8 }),
+    wood: new THREE.MeshPhysicalMaterial({ color: 0xffffff, map: grain, bumpMap: grain, bumpScale: 1.2, roughness: 0.5, clearcoat: 0.5, clearcoatRoughness: 0.25 }),
+    accent: new THREE.MeshPhysicalMaterial({ color: 0xe8b84f, roughness: 0.3, metalness: 0.8, clearcoat: 0.6 }),
+    brass: new THREE.MeshPhysicalMaterial({ color: 0xd9a441, roughness: 0.25, metalness: 1 }),
+    olive: new THREE.MeshPhysicalMaterial({ color: 0x5b6b34, roughness: 0.55, metalness: 0.2, clearcoat: 0.3 }),
+    red: new THREE.MeshPhysicalMaterial({ color: 0xb8322a, roughness: 0.45, clearcoat: 0.6 }),
+    glass: new THREE.MeshPhysicalMaterial({ color: 0x3a6aa8, roughness: 0.04, metalness: 0.3, clearcoat: 1, emissive: 0x0a2244, emissiveIntensity: 0.6 }),
+    dot: new THREE.MeshBasicMaterial({ color: 0xff2a2a }),
+    glow: new THREE.MeshBasicMaterial({ color: 0x7dffb0 }),
+  };
+  for (const m of Object.values(gunMats)) m.userData.keep = true;
+  return gunMats;
+}
+
 export function buildGun(key) {
   const g = new THREE.Group();
-  const dark = std(0x2b2d31, 0.45, 0.6);
-  const mid = std(0x4b4f57, 0.5, 0.5);
-  const wood = std(0x7a4a24, 0.8);
-  const accent = std(0xe0b450, 0.5, 0.3);
-  const box = (w, h, d, mat, x, y, z) => { const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat); m.position.set(x, y, z); g.add(m); return m; };
-  const cyl = (r, len, mat, x, y, z, r2 = r) => {
-    const m = new THREE.Mesh(new THREE.CylinderGeometry(r, r2, len, 12), mat);
-    m.rotation.x = Math.PI / 2; m.position.set(x, y, z); g.add(m); return m;
+  const M = getGunMats();
+  const add = (geo, mat, x, y, z) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); g.add(m); return m; };
+  const box = (w, h, d, mat, x, y, z, r = 0.012) => add(roundedBox(w, h, d, Math.min(r, w * 0.3, h * 0.3, d * 0.3)), mat, x, y, z);
+  const cyl = (r, len, mat, x, y, z, r2 = r, seg = 16) => {
+    const m = add(new THREE.CylinderGeometry(r, r2, len, seg), mat, x, y, z);
+    m.rotation.x = Math.PI / 2; return m;
+  };
+  // Picatinny rail: a strip with little teeth
+  const rail = (len, x, y, z) => {
+    box(0.042, 0.014, len, M.metal, x, y, z, 0.004);
+    for (let i = 0; i < Math.floor(len / 0.028); i++) box(0.046, 0.01, 0.012, M.metal, x, y + 0.01, z - len / 2 + 0.014 + i * 0.028, 0.002);
+  };
+  // optic with lenses at both ends; `dot` adds a glowing red dot
+  const scope = (len, r, y, z, dot) => {
+    cyl(r, len, M.poly, 0, y, z);
+    cyl(r * 1.25, 0.05, M.metal, 0, y, z - len / 2);
+    cyl(r * 1.15, 0.05, M.metal, 0, y, z + len / 2);
+    const front = add(new THREE.CircleGeometry(r * 1.1, 20), M.glass, 0, y, z - len / 2 - 0.026); front.rotation.y = Math.PI;
+    add(new THREE.CircleGeometry(r * 1.0, 20), M.glass, 0, y, z + len / 2 + 0.026);
+    cyl(r * 0.45, 0.05, M.metal, 0, y + r * 1.1, z); // turret
+    box(0.03, 0.04, 0.03, M.metal, 0, y - r - 0.02, z - len * 0.3);
+    box(0.03, 0.04, 0.03, M.metal, 0, y - r - 0.02, z + len * 0.3);
+    if (dot) add(new THREE.SphereGeometry(0.006, 6, 4), M.dot, 0, y, z + len / 2 + 0.03);
+  };
+  const triggerGuard = (y, z) => {
+    const t = add(new THREE.TorusGeometry(0.035, 0.007, 6, 14, Math.PI), M.metal, 0, y, z);
+    t.rotation.set(0, Math.PI / 2, Math.PI);
+    box(0.012, 0.04, 0.012, M.steel, 0, y + 0.005, z - 0.005, 0.004).rotation.x = 0.3; // trigger
   };
   let muzzle = -0.6;
   switch (key) {
-    case 'rifle':
-      box(0.08, 0.12, 0.5, dark, 0, 0, -0.1);
-      cyl(0.022, 0.36, mid, 0, 0.02, -0.52);
-      box(0.06, 0.2, 0.08, dark, 0, -0.14, -0.12).rotation.x = 0.25;
-      box(0.07, 0.12, 0.24, wood, 0, -0.02, 0.26);
-      box(0.06, 0.1, 0.06, wood, 0, -0.1, 0.06).rotation.x = -0.4;
-      box(0.02, 0.05, 0.02, accent, 0, 0.09, -0.3);
-      box(0.08, 0.06, 0.18, wood, 0, -0.03, -0.32);
-      muzzle = -0.72; break;
-    case 'shotgun':
-      box(0.09, 0.12, 0.42, dark, 0, 0, -0.05);
-      cyl(0.03, 0.6, mid, 0, 0.03, -0.5);
-      cyl(0.026, 0.5, mid, 0, -0.035, -0.45);
-      box(0.1, 0.08, 0.2, wood, 0, -0.04, -0.42);
-      box(0.07, 0.14, 0.28, wood, 0, -0.04, 0.3);
-      muzzle = -0.8; break;
-    case 'sniper':
-      box(0.07, 0.1, 0.55, dark, 0, 0, -0.05);
-      cyl(0.02, 0.6, mid, 0, 0.02, -0.62);
-      cyl(0.045, 0.32, std(0x15171a, 0.3, 0.7), 0, 0.12, -0.08);
-      box(0.03, 0.05, 0.03, dark, 0, 0.07, -0.18);
-      box(0.03, 0.05, 0.03, dark, 0, 0.07, 0.02);
-      box(0.07, 0.15, 0.3, wood, 0, -0.05, 0.33);
-      box(0.05, 0.14, 0.06, dark, 0, -0.12, -0.05);
-      muzzle = -0.92; break;
-    case 'smg':
-      box(0.08, 0.12, 0.36, dark, 0, 0, -0.04);
-      cyl(0.022, 0.18, mid, 0, 0.02, -0.3);
-      box(0.05, 0.28, 0.06, dark, 0, -0.18, -0.1);
-      box(0.05, 0.12, 0.06, mid, 0, -0.1, 0.08).rotation.x = -0.3;
-      box(0.04, 0.04, 0.2, mid, 0, 0, 0.22);
-      box(0.06, 0.02, 0.06, accent, 0, 0.07, -0.12);
-      muzzle = -0.4; break;
-    case 'dmr':
-      box(0.075, 0.12, 0.52, dark, 0, 0, -0.06);
-      cyl(0.022, 0.42, mid, 0, 0.02, -0.52);
-      cyl(0.035, 0.2, std(0x15171a, 0.3, 0.7), 0, 0.11, -0.06);
-      box(0.05, 0.16, 0.07, dark, 0, -0.12, -0.12);
-      box(0.07, 0.13, 0.26, accent, 0, -0.03, 0.27);
+    case 'rifle': {
+      box(0.075, 0.1, 0.36, M.metal, 0, 0.005, -0.06);                  // upper receiver
+      box(0.07, 0.07, 0.3, M.poly, 0, -0.06, -0.04);                     // lower receiver
+      box(0.085, 0.09, 0.3, M.poly, 0, 0.005, -0.38, 0.02);               // handguard
+      for (let i = 0; i < 4; i++) box(0.088, 0.02, 0.04, M.metal, 0, 0.005, -0.28 - i * 0.065, 0.006); // vents
+      cyl(0.016, 0.24, M.steel, 0, 0.02, -0.62);                         // barrel
+      cyl(0.026, 0.07, M.metal, 0, 0.02, -0.7, 0.024, 10);                // muzzle brake
+      rail(0.42, 0, 0.065, -0.2);
+      scope(0.11, 0.026, 0.115, -0.1, true);                              // red dot
+      box(0.012, 0.045, 0.012, M.metal, 0, 0.09, -0.48, 0.004);          // front sight
+      const mag = box(0.05, 0.17, 0.08, M.poly, 0, -0.16, -0.12, 0.012); // curved magazine
+      mag.rotation.x = 0.22;
+      box(0.05, 0.06, 0.07, M.poly, 0, -0.25, -0.15, 0.012).rotation.x = 0.4;
+      box(0.05, 0.15, 0.06, M.grip, 0, -0.12, 0.08, 0.015).rotation.x = -0.35; // pistol grip
+      triggerGuard(-0.1, 0.0);
+      box(0.06, 0.1, 0.24, M.wood, 0, -0.03, 0.26, 0.025);               // wooden stock
+      box(0.065, 0.12, 0.03, M.poly, 0, -0.03, 0.39, 0.012);              // butt pad
+      box(0.02, 0.025, 0.04, M.accent, 0.04, 0.03, 0.04, 0.006);          // charging handle
       muzzle = -0.74; break;
+    }
+    case 'shotgun': {
+      box(0.085, 0.11, 0.34, M.metal, 0, 0, -0.03);
+      cyl(0.028, 0.62, M.steel, 0, 0.03, -0.5);                          // barrel
+      cyl(0.024, 0.5, M.metal, 0, -0.03, -0.44);                         // tube magazine
+      const pump = box(0.095, 0.075, 0.2, M.wood, 0, -0.03, -0.42, 0.025); // pump
+      for (let i = 0; i < 5; i++) box(0.1, 0.008, 0.012, M.metal, 0, -0.03, -0.5 + i * 0.04, 0.003);
+      pump.userData.pump = true;
+      add(new THREE.SphereGeometry(0.009, 8, 6), M.brass, 0, 0.065, -0.79); // bead sight
+      box(0.07, 0.12, 0.3, M.wood, 0, -0.05, 0.3, 0.03);                 // stock
+      box(0.075, 0.13, 0.03, M.poly, 0, -0.05, 0.46, 0.012);
+      box(0.05, 0.12, 0.06, M.wood, 0, -0.1, 0.12, 0.015).rotation.x = -0.3;
+      triggerGuard(-0.08, 0.03);
+      // side saddle with shells
+      box(0.012, 0.05, 0.14, M.poly, 0.05, 0, -0.02, 0.004);
+      for (let i = 0; i < 4; i++) {
+        const sh = cyl(0.012, 0.05, M.red, 0.065, 0, -0.07 + i * 0.033, 0.012, 8);
+        sh.rotation.set(0, 0, 0); sh.position.y = 0.005;
+        add(new THREE.CylinderGeometry(0.013, 0.013, 0.012, 8), M.brass, 0.065, -0.026, -0.07 + i * 0.033);
+      }
+      muzzle = -0.81; break;
+    }
+    case 'sniper': {
+      box(0.07, 0.09, 0.4, M.metal, 0, 0, -0.05);
+      const barrel = cyl(0.02, 0.62, M.steel, 0, 0.02, -0.56);
+      barrel.userData.fluted = true;
+      for (let i = 0; i < 3; i++) cyl(0.022, 0.015, M.metal, 0, 0.02, -0.4 - i * 0.12);
+      cyl(0.03, 0.08, M.metal, 0, 0.02, -0.89, 0.027, 10);                // muzzle brake
+      scope(0.34, 0.04, 0.12, -0.07, false);
+      box(0.025, 0.04, 0.025, M.metal, 0, 0.065, -0.18);
+      box(0.025, 0.04, 0.025, M.metal, 0, 0.065, 0.04);
+      cyl(0.01, 0.06, M.steel, 0.05, 0.02, 0.05).rotation.set(0, 0, Math.PI / 2); // bolt handle
+      add(new THREE.SphereGeometry(0.018, 10, 8), M.steel, 0.085, 0.02, 0.05);
+      box(0.065, 0.13, 0.3, M.wood, 0, -0.04, 0.3, 0.03);                // stock
+      box(0.06, 0.05, 0.12, M.wood, 0, 0.04, 0.28, 0.02);                // cheek rest
+      box(0.05, 0.13, 0.06, M.grip, 0, -0.1, 0.1, 0.015).rotation.x = -0.25;
+      triggerGuard(-0.07, 0.02);
+      box(0.04, 0.07, 0.07, M.poly, 0, -0.08, -0.04);                    // magazine
+      for (const s of [-1, 1]) { const leg = cyl(0.007, 0.22, M.metal, s * 0.025, -0.03, -0.42); leg.rotation.x = Math.PI / 2 - 0.12; } // folded bipod
+      muzzle = -0.93; break;
+    }
+    case 'smg': {
+      box(0.075, 0.1, 0.3, M.metal, 0, 0, -0.04);
+      box(0.07, 0.06, 0.12, M.poly, 0, 0.005, -0.24);
+      cyl(0.028, 0.14, M.metal, 0, 0.02, -0.33);                         // short suppressor
+      rail(0.18, 0, 0.06, -0.06);
+      box(0.01, 0.03, 0.01, M.metal, 0, 0.08, -0.16, 0.003);
+      box(0.012, 0.03, 0.02, M.metal, 0, 0.08, 0.06, 0.004);
+      box(0.042, 0.26, 0.05, M.poly, 0, -0.17, -0.12, 0.01);             // stick magazine
+      box(0.046, 0.12, 0.055, M.grip, 0, -0.1, 0.06, 0.014).rotation.x = -0.3;
+      triggerGuard(-0.08, -0.01);
+      // folding wire stock
+      box(0.012, 0.012, 0.22, M.steel, 0.025, 0.01, 0.2, 0.004);
+      box(0.012, 0.012, 0.22, M.steel, -0.025, 0.01, 0.2, 0.004);
+      box(0.06, 0.07, 0.015, M.poly, 0, -0.01, 0.31, 0.006);
+      box(0.06, 0.018, 0.05, M.accent, 0, 0.06, -0.12, 0.006);
+      muzzle = -0.41; break;
+    }
+    case 'dmr': {
+      box(0.072, 0.1, 0.42, M.metal, 0, 0, -0.06);
+      box(0.08, 0.085, 0.22, M.wood, 0, -0.01, -0.36, 0.025);            // wooden handguard
+      cyl(0.019, 0.3, M.steel, 0, 0.02, -0.58);
+      cyl(0.024, 0.05, M.metal, 0, 0.02, -0.73);
+      scope(0.2, 0.03, 0.11, -0.06, false);
+      box(0.045, 0.15, 0.07, M.poly, 0, -0.13, -0.12, 0.012);            // box magazine
+      box(0.05, 0.13, 0.06, M.grip, 0, -0.1, 0.08, 0.014).rotation.x = -0.3;
+      triggerGuard(-0.08, 0.0);
+      box(0.068, 0.12, 0.25, M.accent, 0, -0.03, 0.27, 0.03);           // golden stock
+      box(0.072, 0.13, 0.03, M.poly, 0, -0.03, 0.41, 0.012);
+      muzzle = -0.76; break;
+    }
     case 'launcher': {
-      cyl(0.085, 0.9, std(0x556b2f, 0.7, 0.2), 0, 0.03, -0.15);
-      cyl(0.1, 0.08, dark, 0, 0.03, -0.6);
-      cyl(0.1, 0.08, dark, 0, 0.03, 0.3);
-      box(0.05, 0.16, 0.06, dark, 0, -0.12, -0.05);
-      box(0.06, 0.08, 0.12, accent, 0, 0.14, -0.2);
-      const spud = new THREE.Mesh(new THREE.SphereGeometry(0.075, 10, 8), potatoMaterial(0));
-      spud.scale.set(1, 1, 1.6); spud.position.set(0, 0.03, -0.64); g.add(spud);
-      muzzle = -0.66; break;
+      cyl(0.085, 0.9, M.olive, 0, 0.03, -0.15, 0.085, 20);
+      cyl(0.1, 0.09, M.metal, 0, 0.03, -0.6, 0.1, 20);
+      cyl(0.105, 0.09, M.metal, 0, 0.03, 0.3, 0.095, 20);
+      for (const z of [-0.35, 0.05]) cyl(0.089, 0.03, M.accent, 0, 0.03, z, 0.089, 20); // stripes
+      box(0.045, 0.15, 0.06, M.grip, 0, -0.11, -0.05, 0.014);
+      box(0.045, 0.12, 0.06, M.grip, 0, -0.1, -0.3, 0.014);
+      triggerGuard(-0.08, -0.08);
+      box(0.06, 0.09, 0.13, M.poly, -0.08, 0.11, -0.2, 0.015);          // sight box
+      add(new THREE.CircleGeometry(0.025, 14), M.glass, -0.08, 0.11, -0.136);
+      add(new THREE.SphereGeometry(0.006, 6, 4), M.glow, -0.08, 0.13, -0.135);
+      const spud = new THREE.Mesh(lumpyGeometry(2), potatoMaterial(0));
+      spud.scale.set(0.15, 0.15, 0.24); spud.rotation.x = Math.PI / 2; spud.position.set(0, 0.03, -0.66); g.add(spud);
+      muzzle = -0.68; break;
     }
     case 'pistol':
-    default:
-      box(0.06, 0.08, 0.26, dark, 0, 0, -0.06);
-      box(0.055, 0.15, 0.07, wood, 0, -0.1, 0.03).rotation.x = -0.2;
-      box(0.02, 0.03, 0.02, accent, 0, 0.055, -0.17);
+    default: {
+      box(0.05, 0.05, 0.22, M.metal, 0, 0.01, -0.06, 0.01);               // slide
+      for (let i = 0; i < 5; i++) box(0.052, 0.035, 0.006, M.poly, 0, 0.015, 0.02 + i * 0.012, 0.002); // serrations
+      box(0.046, 0.04, 0.2, M.poly, 0, -0.03, -0.05, 0.01);               // frame
+      cyl(0.011, 0.03, M.steel, 0, 0.012, -0.18);
+      box(0.045, 0.14, 0.065, M.grip, 0, -0.1, 0.03, 0.016).rotation.x = -0.2;
+      triggerGuard(-0.06, -0.04);
+      box(0.012, 0.016, 0.012, M.metal, 0, 0.043, -0.155, 0.003);
+      box(0.03, 0.016, 0.012, M.metal, 0, 0.043, 0.04, 0.003);
+      add(new THREE.SphereGeometry(0.004, 6, 4), M.glow, 0, 0.052, -0.155);
+      box(0.02, 0.02, 0.02, M.accent, 0, 0.02, 0.06, 0.005);
       muzzle = -0.2; break;
+    }
   }
   g.userData.muzzle = muzzle;
   return g;
@@ -1185,15 +1641,358 @@ export function buildGun(key) {
 // ---------------------------------------------------------------- small props
 export function buildAmmoBox() {
   const g = new THREE.Group();
-  const b = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.35, 0.4), std(0x3f6b2f, 0.7));
-  g.add(b);
-  const s = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.08, 0.42), std(0xf2c230, 0.5));
-  g.add(s);
+  const M = getGunMats();
+  const body = new THREE.Mesh(roundedBox(0.62, 0.34, 0.4, 0.04), std(0x3f6b2f, 0.55, 0.15, { vertexColors: false }));
+  g.add(body);
+  const band = new THREE.Mesh(roundedBox(0.64, 0.08, 0.42, 0.02), std(0xf2c230, 0.4, 0.3));
+  band.position.y = 0.02;
+  g.add(band);
+  const lid = new THREE.Mesh(roundedBox(0.6, 0.04, 0.38, 0.015), std(0x355a28, 0.5, 0.2));
+  lid.position.y = 0.19;
+  g.add(lid);
+  for (let i = 0; i < 4; i++) {
+    const shell = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.12, 10), M.brass);
+    shell.position.set(-0.12 + i * 0.08, 0.27, 0);
+    const tip = new THREE.Mesh(new THREE.ConeGeometry(0.03, 0.06, 10), M.steel);
+    tip.position.y = 0.09;
+    shell.add(tip);
+    g.add(shell);
+  }
+  g.add(glowRing(0x7ed957));
   return g;
 }
 
+// Soft glowing ring under pickups so they are easy to spot
+function glowRing(color) {
+  const m = new THREE.Mesh(new THREE.RingGeometry(0.45, 0.75, 32),
+    new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.45, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide }));
+  m.rotation.x = -Math.PI / 2;
+  m.position.y = -0.5;
+  m.userData.ring = true;
+  return m;
+}
+
 export function buildMiniPotato(colorIdx = 0, glow = false) {
-  const m = new THREE.Mesh(lumpyGeometry(1), glow ? std(0xff7a2a, 0.6, 0, { emissive: 0xff3300, emissiveIntensity: 0.6 }) : potatoMaterial(colorIdx));
+  const m = new THREE.Mesh(lumpyGeometry(1), glow
+    ? new THREE.MeshPhysicalMaterial({ color: 0xff7a2a, roughness: 0.5, emissive: 0xff3300, emissiveIntensity: 0.9, clearcoat: 0.5 })
+    : potatoMaterial(colorIdx));
   m.scale.set(0.22, 0.3, 0.2);
   return m;
+}
+
+// Hot Potato grenade pickup: a glowing spud with a ring
+export function buildNadePickup() {
+  const g = new THREE.Group();
+  const p = buildMiniPotato(0, true);
+  p.scale.multiplyScalar(1.3);
+  g.add(p, glowRing(0xff7a2a));
+  return g;
+}
+
+// ---------------------------------------------------------------- hiding places
+// Bushes, hedges, tall grass, steam, desert brush and snowy shrubs. They don't collide:
+// players walk in and are concealed. Each one gets its own materials so the one you're
+// standing in can fade out (userData.fade) while the others stay solid.
+let leafTexCache = null;
+function leafTexture() {
+  if (leafTexCache) return leafTexCache;
+  seed = 6060;
+  leafTexCache = canvasTex(256, (g, s) => {
+    g.fillStyle = '#3f7f33'; g.fillRect(0, 0, s, s);
+    for (let i = 0; i < 520; i++) {
+      const x = rnd() * s, y = rnd() * s, a = rnd() * Math.PI, l = 8 + rnd() * 10;
+      const c = new THREE.Color().setHSL(0.26 + rnd() * 0.07, 0.45 + rnd() * 0.25, 0.22 + rnd() * 0.22);
+      g.fillStyle = '#' + c.getHexString();
+      g.save(); g.translate(x, y); g.rotate(a);
+      g.beginPath(); g.ellipse(0, 0, l, l * 0.42, 0, 0, 7); g.fill();
+      g.strokeStyle = 'rgba(0,0,0,0.18)'; g.lineWidth = 1; g.beginPath(); g.moveTo(-l, 0); g.lineTo(l, 0); g.stroke();
+      g.restore();
+    }
+  });
+  return leafTexCache;
+}
+
+function blobGeo(r, seedN) {
+  const geo = new THREE.IcosahedronGeometry(r, 2);
+  const p = geo.attributes.position, v = new THREE.Vector3();
+  for (let i = 0; i < p.count; i++) {
+    v.fromBufferAttribute(p, i);
+    const n = Math.sin(v.x * 5 + seedN) * Math.sin(v.y * 6 + seedN * 2) * Math.sin(v.z * 5 + seedN * 3);
+    v.multiplyScalar(1 + n * 0.12 + Math.sin(v.x * 17 + v.z * 13) * 0.03);
+    p.setXYZ(i, v.x, v.y, v.z);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+export function buildHide(h, idx = 0) {
+  const g = new THREE.Group();
+  g.position.set(h.x, h.y, h.z);
+  seed = 8000 + idx * 131 + Math.round(h.x * 7 + h.z * 3);
+  const fade = [];
+  const mat = (opts) => { const m = new THREE.MeshStandardMaterial({ transparent: false, opacity: 1, ...opts }); fade.push(m); return m; };
+  const rx = h.w / 2, rz = h.d / 2;
+  switch (h.kind) {
+    case 'bush': case 'brush': case 'hedge': {
+      const dry = h.kind === 'brush';
+      const leaf = mat({ map: leafTexture(), bumpMap: leafTexture(), bumpScale: 3, roughness: 0.85, color: dry ? 0xb59a5a : 0xffffff });
+      if (h.kind === 'hedge') {
+        const core = new THREE.Mesh(roundedBox(h.w, h.h * 0.92, h.d, 0.35), leaf);
+        core.geometry.deleteAttribute('color');
+        core.position.y = h.h * 0.46;
+        core.castShadow = core.receiveShadow = true;
+        g.add(core);
+        const n = Math.max(3, Math.round((h.w + h.d) / 1.2));
+        for (let i = 0; i < n; i++) {
+          const b = new THREE.Mesh(blobGeo(0.55, i), leaf);
+          const along = h.w > h.d;
+          b.position.set(along ? -rx + 0.5 + rnd() * (h.w - 1) : (rnd() - 0.5) * h.w * 0.6, h.h * 0.86 + rnd() * 0.12,
+            along ? (rnd() - 0.5) * h.d * 0.6 : -rz + 0.5 + rnd() * (h.d - 1));
+          b.castShadow = true;
+          g.add(b);
+        }
+      } else {
+        // a dome of overlapping leafy blobs, tall enough to swallow a spud
+        const n = dry ? 9 : 11;
+        for (let i = 0; i < n; i++) {
+          const a = (i / n) * Math.PI * 2 + rnd() * 0.4;
+          const ring = i % 3 === 0 ? 0.25 : 0.72;
+          const r = (0.75 + rnd() * 0.3) * Math.min(rx, rz) * (ring < 0.5 ? 0.85 : 0.62);
+          const b = new THREE.Mesh(blobGeo(r, i + idx), leaf);
+          b.position.set(Math.cos(a) * rx * ring, r * 0.85 + (ring < 0.5 ? h.h * 0.32 : 0.05), Math.sin(a) * rz * ring);
+          b.scale.y = dry ? 0.85 : 1;
+          b.castShadow = b.receiveShadow = true;
+          g.add(b);
+        }
+        const top = new THREE.Mesh(blobGeo(Math.min(rx, rz) * 0.62, idx + 9), leaf);
+        top.position.y = h.h - Math.min(rx, rz) * 0.45;
+        top.castShadow = true;
+        g.add(top);
+        if (dry) {
+          // twigs poking out
+          const twig = mat({ color: 0x6b4a2a, roughness: 0.9 });
+          for (let i = 0; i < 10; i++) {
+            const t = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.03, 0.8, 5), twig);
+            const a = rnd() * Math.PI * 2;
+            t.position.set(Math.cos(a) * rx * 0.8, 0.6 + rnd() * h.h * 0.6, Math.sin(a) * rz * 0.8);
+            t.rotation.set(rnd() - 0.5, 0, Math.cos(a) * 0.9);
+            g.add(t);
+          }
+        } else {
+          // a sprinkle of flowers or berries
+          const petal = mat({ color: [0xffd1e8, 0xfff1a8, 0xff6f6f][idx % 3], roughness: 0.5, emissive: 0x221111 });
+          const fg = new THREE.SphereGeometry(0.06, 8, 6);
+          for (let i = 0; i < 14; i++) {
+            const a = rnd() * Math.PI * 2, y = 0.5 + rnd() * (h.h - 0.5);
+            const f = new THREE.Mesh(fg, petal);
+            const rr = Math.sqrt(Math.max(0, 1 - Math.pow((y - h.h * 0.5) / (h.h * 0.6), 2)));
+            f.position.set(Math.cos(a) * rx * 0.95 * rr, y, Math.sin(a) * rz * 0.95 * rr);
+            g.add(f);
+          }
+        }
+      }
+      break;
+    }
+    case 'grass': {
+      // dense tall grass: instanced blades plus a darker filling so nobody peeks through
+      const blade = new THREE.PlaneGeometry(0.16, 1, 1, 4);
+      const p = blade.attributes.position;
+      for (let i = 0; i < p.count; i++) {
+        const y = p.getY(i) + 0.5;
+        p.setX(i, p.getX(i) * (1 - y * 0.85));
+        p.setZ(i, y * y * 0.25);
+        p.setY(i, y);
+      }
+      blade.computeVertexNormals();
+      const bm = mat({ color: 0xffffff, side: THREE.DoubleSide, roughness: 0.7, vertexColors: false });
+      const count = Math.round(h.w * h.d * 42);
+      const inst = new THREE.InstancedMesh(blade, bm, count);
+      const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler(), sc = new THREE.Vector3(), ps = new THREE.Vector3();
+      const col = new THREE.Color();
+      for (let i = 0; i < count; i++) {
+        const a = rnd() * Math.PI * 2, rr = Math.sqrt(rnd());
+        ps.set(Math.cos(a) * rx * rr, 0, Math.sin(a) * rz * rr);
+        e.set((rnd() - 0.5) * 0.3, rnd() * Math.PI * 2, (rnd() - 0.5) * 0.3);
+        q.setFromEuler(e);
+        const hh = h.h * (0.75 + rnd() * 0.45) * (1 - rr * 0.25);
+        sc.set(1 + rnd(), hh, 1);
+        m4.compose(ps, q, sc);
+        inst.setMatrixAt(i, m4);
+        inst.setColorAt(i, col.setHSL(0.2 + rnd() * 0.09, 0.5 + rnd() * 0.2, 0.3 + rnd() * 0.18));
+      }
+      inst.castShadow = true;
+      g.add(inst);
+      const fill = mat({ color: 0x3f6f2a, roughness: 1 });
+      const core = new THREE.Mesh(new THREE.SphereGeometry(1, 16, 10), fill);
+      core.scale.set(rx * 0.72, h.h * 0.62, rz * 0.72);
+      core.position.y = h.h * 0.32;
+      g.add(core);
+      g.userData.sway = inst;
+      break;
+    }
+    case 'steam': {
+      // a floor grate venting thick steam
+      const grate = new THREE.Mesh(new THREE.CylinderGeometry(rx * 0.55, rx * 0.6, 0.12, 24), std(0x2a2c30, 0.45, 0.8));
+      grate.position.y = 0.06;
+      g.add(grate);
+      const bars = std(0x55595f, 0.4, 0.9);
+      for (let i = -3; i <= 3; i++) {
+        const bar = new THREE.Mesh(new THREE.BoxGeometry(rx * 1.05, 0.05, 0.05), bars);
+        bar.position.set(0, 0.13, i * rx * 0.14);
+        g.add(bar);
+      }
+      const puffs = [];
+      for (let i = 0; i < 26; i++) {
+        const sm = new THREE.SpriteMaterial({ map: puffTexture(), color: 0xf4f1ea, transparent: true, opacity: 0.9, depthWrite: false });
+        fade.push(sm);
+        const s = new THREE.Sprite(sm);
+        s.userData = { ph: rnd(), ox: (rnd() - 0.5) * rx * 0.9, oz: (rnd() - 0.5) * rz * 0.9, sp: 0.25 + rnd() * 0.25 };
+        g.add(s);
+        puffs.push(s);
+      }
+      g.userData.puffs = puffs;
+      break;
+    }
+    case 'snowbush': {
+      const leaf = mat({ map: leafTexture(), color: 0x7fa58a, roughness: 0.85, bumpMap: leafTexture(), bumpScale: 2 });
+      const snow = mat({ color: 0xf6fbff, roughness: 0.7 });
+      const spots = [[0, 0, 1], [0.6, 0.3, 0.75], [-0.55, 0.4, 0.8], [0.15, -0.6, 0.78], [-0.2, 0.65, 0.7]];
+      for (const [px, pz, s] of spots) {
+        for (let k = 0; k < 3; k++) {
+          const c = new THREE.Mesh(new THREE.ConeGeometry((1.3 - k * 0.35) * s * Math.min(rx, rz) * 0.8, 1.1 * s, 9), k === 2 ? snow : leaf);
+          c.position.set(px * rx * 0.7, (0.55 + k * 0.55) * s * (h.h / 2), pz * rz * 0.7);
+          c.castShadow = true;
+          g.add(c);
+        }
+      }
+      const drift = new THREE.Mesh(new THREE.SphereGeometry(1, 16, 8, 0, Math.PI * 2, 0, Math.PI / 2), snow);
+      drift.scale.set(rx * 0.95, h.h * 0.55, rz * 0.95);
+      g.add(drift);
+      break;
+    }
+  }
+  g.userData.fade = fade;
+  g.userData.kind = h.kind;
+  g.userData.opacity = 1;
+  return g;
+}
+
+// Gentle motion for hiding places: swaying grass, rising steam, and fading the one you stand in.
+export function animateHide(g, t, dt, inside) {
+  const u = g.userData;
+  const want = inside ? (u.kind === 'steam' ? 0.25 : 0.32) : 1;
+  u.opacity += (want - u.opacity) * Math.min(1, dt * 8);
+  for (const m of u.fade) {
+    if (m.isSpriteMaterial) continue; // steam puffs fade below
+    m.opacity = u.opacity;
+    m.transparent = u.opacity < 0.98;
+    m.depthWrite = !m.transparent;
+  }
+  if (u.sway) u.sway.rotation.z = Math.sin(t / 900 + g.position.x) * 0.02;
+  else if (u.kind !== 'steam') g.rotation.z = Math.sin(t / 1300 + g.position.x) * 0.006;
+  if (u.puffs) {
+    for (const s of u.puffs) {
+      const d = s.userData;
+      const ph = (d.ph + t / 1000 * d.sp) % 1;
+      s.position.set(d.ox * (1 + ph * 0.6), 0.2 + ph * 3.2, d.oz * (1 + ph * 0.6));
+      const sz = 1.2 + ph * 2.4;
+      s.scale.set(sz, sz, 1);
+      s.material.opacity = Math.sin(ph * Math.PI) * 0.9 * (inside ? 0.35 : 1);
+    }
+  }
+}
+
+// ---------------------------------------------------------------- ambient particles
+// Floating motes that give each map some life: pollen, factory embers, dust, snow.
+export function buildAmbient(theme, size, count = 500) {
+  const cfg = {
+    farm: { color: 0xfff6c8, size: 0.09, fall: -0.05, drift: 0.4, opacity: 0.7, blend: THREE.AdditiveBlending },
+    town: { color: 0xffffff, size: 0.08, fall: -0.04, drift: 0.35, opacity: 0.55, blend: THREE.AdditiveBlending },
+    factory: { color: 0xffa14a, size: 0.08, fall: -0.5, drift: 0.3, opacity: 0.85, blend: THREE.AdditiveBlending },
+    canyon: { color: 0xe8c48c, size: 0.12, fall: 0.05, drift: 1.4, opacity: 0.45, blend: THREE.NormalBlending },
+    snow: { color: 0xffffff, size: 0.16, fall: 1.1, drift: 0.5, opacity: 0.95, blend: THREE.NormalBlending },
+  }[theme] || { color: 0xffffff, size: 0.08, fall: 0, drift: 0.3, opacity: 0.5, blend: THREE.AdditiveBlending };
+  const pos = new Float32Array(count * 3);
+  const ext = size + 6;
+  for (let i = 0; i < count; i++) {
+    pos[i * 3] = (Math.random() * 2 - 1) * ext;
+    pos[i * 3 + 1] = Math.random() * 14;
+    pos[i * 3 + 2] = (Math.random() * 2 - 1) * ext;
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  const mat = new THREE.PointsMaterial({ color: cfg.color, size: cfg.size, map: softTexture(), transparent: true, opacity: cfg.opacity, depthWrite: false, blending: cfg.blend, sizeAttenuation: true });
+  const pts = new THREE.Points(geo, mat);
+  pts.frustumCulled = false;
+  pts.userData = { cfg, ext };
+  return pts;
+}
+
+export function animateAmbient(pts, t, dt) {
+  const { cfg, ext } = pts.userData;
+  const a = pts.geometry.attributes.position;
+  const arr = a.array;
+  for (let i = 0; i < arr.length; i += 3) {
+    arr[i] += Math.sin(t / 2000 + i) * cfg.drift * dt;
+    arr[i + 1] -= cfg.fall * dt * (0.6 + (i % 7) / 10);
+    arr[i + 2] += Math.cos(t / 2300 + i * 0.7) * cfg.drift * dt;
+    if (arr[i + 1] < 0) arr[i + 1] += 14;
+    if (arr[i + 1] > 14) arr[i + 1] -= 14;
+    if (arr[i] > ext) arr[i] -= ext * 2; else if (arr[i] < -ext) arr[i] += ext * 2;
+    if (arr[i + 2] > ext) arr[i + 2] -= ext * 2; else if (arr[i + 2] < -ext) arr[i + 2] += ext * 2;
+  }
+  a.needsUpdate = true;
+}
+
+// ---------------------------------------------------------------- ground detail
+// Instanced grass tufts and little flowers on grassy floors (only where nothing stands).
+export function buildGroundDetail(map, density = 1) {
+  const g = new THREE.Group();
+  if (density <= 0) return g;
+  const grassy = map.boxes.filter(b => b[6] === MAT.GRASS && b[4] <= 0.05 && (b[3] - b[0]) > 20);
+  if (!grassy.length) return g;
+  seed = 4400 + map.size;
+  const blade = new THREE.PlaneGeometry(0.08, 0.35, 1, 2);
+  const p = blade.attributes.position;
+  for (let i = 0; i < p.count; i++) { const y = p.getY(i) + 0.175; p.setX(i, p.getX(i) * (1 - y * 2.2)); p.setY(i, y); p.setZ(i, y * y * 0.6); }
+  blade.computeVertexNormals();
+  const count = Math.round(2400 * density);
+  const inst = new THREE.InstancedMesh(blade, new THREE.MeshStandardMaterial({ color: 0xffffff, side: THREE.DoubleSide, roughness: 0.85 }), count);
+  const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler(), sc = new THREE.Vector3(), ps = new THREE.Vector3(), col = new THREE.Color();
+  const blocked = (x, z) => map.boxes.some(b => b[4] > 0.05 && x > b[0] - 0.2 && x < b[3] + 0.2 && z > b[2] - 0.2 && z < b[5] + 0.2);
+  let n = 0;
+  for (let tries = 0; n < count && tries < count * 3; tries++) {
+    const x = (rnd() * 2 - 1) * map.size, z = (rnd() * 2 - 1) * map.size;
+    if (blocked(x, z)) continue;
+    for (let k = 0; k < 3 && n < count; k++) {
+      ps.set(x + (rnd() - 0.5) * 0.3, 0, z + (rnd() - 0.5) * 0.3);
+      e.set(0, rnd() * Math.PI * 2, (rnd() - 0.5) * 0.4);
+      q.setFromEuler(e);
+      const s = 0.7 + rnd() * 0.9;
+      sc.set(s, s, s);
+      m4.compose(ps, q, sc);
+      inst.setMatrixAt(n, m4);
+      inst.setColorAt(n, col.setHSL(0.24 + rnd() * 0.06, 0.45 + rnd() * 0.2, 0.28 + rnd() * 0.15));
+      n++;
+    }
+  }
+  inst.count = n;
+  inst.receiveShadow = true;
+  g.add(inst);
+  // flowers
+  const fcount = Math.round(260 * density);
+  const fl = new THREE.InstancedMesh(new THREE.SphereGeometry(0.05, 6, 4), new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.6 }), fcount);
+  let f = 0;
+  for (let tries = 0; f < fcount && tries < fcount * 4; tries++) {
+    const x = (rnd() * 2 - 1) * map.size, z = (rnd() * 2 - 1) * map.size;
+    if (blocked(x, z)) continue;
+    ps.set(x, 0.18 + rnd() * 0.1, z);
+    m4.compose(ps, q.identity(), sc.set(1, 0.7, 1));
+    fl.setMatrixAt(f, m4);
+    fl.setColorAt(f, col.set([0xffffff, 0xffe066, 0xff8fb1, 0xb18fff][Math.floor(rnd() * 4)]));
+    f++;
+  }
+  fl.count = f;
+  g.add(fl);
+  return g;
 }

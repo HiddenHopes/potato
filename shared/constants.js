@@ -139,6 +139,23 @@ export const charColor = (id, idx) => { const cs = charDef(id).colors; return (c
 
 export const PICKUP_RESPAWN = 15; // seconds
 
+// Bot difficulty presets, chosen when a room with bots is created.
+//  skill: accuracy multiplier range, react: ms before the first shot at a new target,
+//  turn: aim turn speed, sight: how far bots notice enemies (m), hs: headshot chance,
+//  accMax: best possible hit chance, nade: grenade throws per second when in range,
+//  seeHidden: how close a hidden player must be to get spotted (m), strafe: dodge strength.
+export const DIFFICULTY = {
+  easy:   { name: 'Easy',   desc: 'Chill bots, slow aim',    skill: [0.25, 0.42], react: [800, 1300], turn: 3.5, sight: 42, hs: 0.04, accMax: 0.32, nade: 0,    seeHidden: 2.5, strafe: 0.4, retreat: false },
+  normal: { name: 'Normal', desc: 'A fair fight',            skill: [0.45, 0.8],  react: [400, 750],  turn: 7,   sight: 65, hs: 0.1,  accMax: 0.55, nade: 0.04, seeHidden: 4,   strafe: 0.8, retreat: false },
+  hard:   { name: 'Hard',   desc: 'Sharp, sneaky, grenades', skill: [0.8, 1.05],  react: [220, 420],  turn: 11,  sight: 80, hs: 0.2,  accMax: 0.7,  nade: 0.1,  seeHidden: 5.5, strafe: 1,   retreat: true },
+  expert: { name: 'Expert', desc: 'No mercy',                skill: [1.05, 1.3],  react: [120, 260],  turn: 16,  sight: 95, hs: 0.3,  accMax: 0.82, nade: 0.16, seeHidden: 7,   strafe: 1.2, retreat: true },
+};
+export const DIFFICULTY_IDS = Object.keys(DIFFICULTY);
+
+// Hiding places (bushes, tall grass, steam): a player inside one is hidden from enemies
+// until they attack, and for this many seconds afterwards they stay visible.
+export const HIDE_REVEAL = 1.5;
+
 export function falloff(w, dist) {
   if (!w.fall) return 1;
   const [a, b] = w.fall;

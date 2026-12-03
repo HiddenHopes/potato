@@ -123,6 +123,19 @@ export function lineOfSight(a, b, boxes) {
   return raycastMap(a, d, boxes, len) >= len - 0.05;
 }
 
+// Index of the hiding place (bush, grass, steam) a player standing at (x, y, z) is inside, or -1.
+// Hides are soft volumes: nothing collides with them, they only conceal.
+export function hideAt(hides, x, y, z) {
+  if (!hides) return -1;
+  for (let i = 0; i < hides.length; i++) {
+    const h = hides[i];
+    if (y > h.y + 0.6 || y < h.y - 0.6) continue;
+    const dx = (x - h.x) / Math.max(0.3, h.w / 2 - 0.2), dz = (z - h.z) / Math.max(0.3, h.d / 2 - 0.2);
+    if (h.round ? dx * dx + dz * dz <= 1 : Math.abs(dx) <= 1 && Math.abs(dz) <= 1) return i;
+  }
+  return -1;
+}
+
 // Height of the highest box top under (x, z).
 export function groundAt(x, z, boxes, below = 50) {
   let best = 0;
