@@ -31,6 +31,8 @@ const stick = { id: null, x: 0, y: 0 };
 const looks = new Map(); // pointerId -> last position
 const fireIds = new Set();
 const R = 58; // joystick radius in px
+// keep getting a finger's moves even when it slides off the control (a finger lifted already throws)
+const capture = (target, id) => { try { target.setPointerCapture(id); } catch { /* pointer already gone */ } };
 
 export function initTouch(container, on) {
   el = container;
@@ -48,7 +50,7 @@ export function initTouch(container, on) {
     stop(e);
     if (stick.id !== null) return;
     stick.id = e.pointerId; stick.x = e.clientX; stick.y = e.clientY;
-    left.setPointerCapture(e.pointerId);
+    capture(left, e.pointerId);
     stickEl.hidden = false;
     stickEl.style.left = e.clientX + 'px'; stickEl.style.top = e.clientY + 'px';
     knob.style.transform = 'translate(-50%, -50%)';
@@ -77,7 +79,7 @@ export function initTouch(container, on) {
 
   // right half: drag to look
   const right = el.querySelector('.tright');
-  const lookStart = (e, target) => { looks.set(e.pointerId, [e.clientX, e.clientY]); target.setPointerCapture(e.pointerId); };
+  const lookStart = (e, target) => { looks.set(e.pointerId, [e.clientX, e.clientY]); capture(target, e.pointerId); };
   const lookMove = e => {
     const last = looks.get(e.pointerId);
     if (!last) return;
@@ -97,7 +99,7 @@ export function initTouch(container, on) {
     b.addEventListener('pointerdown', e => {
       stop(e);
       b.classList.add('down');
-      b.setPointerCapture(e.pointerId);
+      capture(b, e.pointerId);
       if (id === 'fire' || id === 'fireL') {
         // the fire button also steers the view while held, like most mobile shooters
         fireIds.add(e.pointerId);

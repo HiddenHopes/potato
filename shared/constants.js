@@ -22,42 +22,54 @@ export const MAX_PLAYERS = 12;
 export const BOT_FILL = 6;           // rooms with bots keep at least this many players
 
 // kind: 'hit' = hitscan, 'proj' = explosive projectile
+// Handling (how each gun feels; the server only checks fire rate, ammo and hits):
+//   spread / adsSpread / moveSpread: cone half-angle in radians from the hip, when aimed, and extra at full run speed
+//   adsTime: seconds to aim down sights. bloom: extra spread per shot in a burst, capped at bloomMax, recovering bloomRec rad/s
+//   kickV / kickH: view recoil per shot (up / sideways). recover: how fast the view settles after you stop firing
+//   vmKick: how hard the gun model kicks back
 export const WEAPONS = {
   rifle: {
     name: 'Spud Rifle', type: 'Assault rifle', desc: 'Full-auto all-rounder', kind: 'hit', auto: true,
     dmg: 22, rate: 105, mag: 30, reserve: 120, pellets: 1, spread: 0.012, adsSpread: 0.005,
     moveSpread: 0.03, hs: 1.6, reload: 1.9, fall: [25, 60], zoom: 1.35, speed: 1, recoil: 0.012,
+    adsTime: 0.17, bloom: 0.0032, bloomMax: 0.02, bloomRec: 0.1, kickV: 0.0105, kickH: 0.0042, recover: 9, vmKick: 0.75,
   },
   shotgun: {
     name: 'Mash Blaster', type: 'Shotgun', desc: 'Devastating up close', kind: 'hit', auto: false,
     dmg: 12, rate: 700, mag: 5, reserve: 25, pellets: 9, spread: 0.085, adsSpread: 0.07,
     moveSpread: 0.01, hs: 1.25, reload: 2.3, fall: [6, 20], zoom: 1.2, speed: 1.03, recoil: 0.05,
+    adsTime: 0.2, bloom: 0, bloomMax: 0, bloomRec: 0, kickV: 0.048, kickH: 0.01, recover: 6, vmKick: 1.5,
   },
   sniper: {
     name: 'Peeler .50', type: 'Sniper rifle', desc: 'One-shot headshots, scope in', kind: 'hit', auto: false,
     dmg: 90, rate: 1300, mag: 4, reserve: 16, pellets: 1, spread: 0.1, adsSpread: 0,
     moveSpread: 0.05, hs: 2.2, reload: 2.6, fall: [80, 200], zoom: 4.5, speed: 0.92, recoil: 0.06,
     scope: true,
+    adsTime: 0.3, bloom: 0, bloomMax: 0, bloomRec: 0, kickV: 0.06, kickH: 0.009, recover: 4.5, vmKick: 1.6,
   },
   smg: {
     name: 'Fry Sprayer', type: 'SMG', desc: 'Fast and mobile', kind: 'hit', auto: true,
     dmg: 14, rate: 62, mag: 40, reserve: 160, pellets: 1, spread: 0.028, adsSpread: 0.016,
     moveSpread: 0.015, hs: 1.4, reload: 1.6, fall: [12, 40], zoom: 1.25, speed: 1.08, recoil: 0.008,
+    adsTime: 0.12, bloom: 0.0028, bloomMax: 0.026, bloomRec: 0.13, kickV: 0.0065, kickH: 0.0052, recover: 11, vmKick: 0.55,
   },
   dmr: {
     name: 'Russet Ranger', type: 'Marksman rifle', desc: 'Precise semi-auto marksman', kind: 'hit', auto: false,
     dmg: 38, rate: 260, mag: 12, reserve: 60, pellets: 1, spread: 0.03, adsSpread: 0.002,
     moveSpread: 0.03, hs: 1.75, reload: 2.1, fall: [40, 100], zoom: 2.2, speed: 0.97, recoil: 0.03,
+    adsTime: 0.21, bloom: 0.007, bloomMax: 0.021, bloomRec: 0.07, kickV: 0.024, kickH: 0.0045, recover: 7, vmKick: 1.05,
   },
   launcher: {
     name: 'Spudzooka', type: 'Rocket launcher', desc: 'Explosive potato rockets', kind: 'proj', auto: false,
     dmg: 110, radius: 4.2, projSpeed: 32, rate: 900, mag: 2, reserve: 8, pellets: 1,
     spread: 0, adsSpread: 0, moveSpread: 0, hs: 1, reload: 2.8, zoom: 1.3, speed: 0.94, recoil: 0.07,
+    adsTime: 0.26, bloom: 0, bloomMax: 0, bloomRec: 0, kickV: 0.055, kickH: 0.006, recover: 4, vmKick: 1.7,
   },
   pistol: {
     name: 'Tot Pistol', type: 'Pistol', desc: 'Sidearm', kind: 'hit', auto: false,
     dmg: 24, rate: 180, mag: 12, reserve: 60, pellets: 1, spread: 0.014, adsSpread: 0.006,
     moveSpread: 0.015, hs: 1.6, reload: 1.4, fall: [15, 45], zoom: 1.25, speed: 1.05, recoil: 0.02,
+    adsTime: 0.12, bloom: 0.0045, bloomMax: 0.016, bloomRec: 0.07, kickV: 0.017, kickH: 0.0045, recover: 9, vmKick: 0.85,
   },
 };
 

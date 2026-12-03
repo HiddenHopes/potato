@@ -137,6 +137,11 @@ How it works:
   - Spudzooka (explosive rockets)
   - Tot Pistol (sidearm)
 - **Hot Potato grenades**, melee, headshots, damage falloff, aim-down-sights, recoil and spread
+- **Gun handling:** every weapon has its own aim-down-sights speed, spread, bloom (spread that grows during a burst and recovers when you pause) and recoil (`adsTime`, `bloom`, `kickV`, `kickH`, `recover`, `vmKick` in [constants.js](shared/constants.js)):
+  - The first shot of a burst is the most accurate. Automatic guns climb and sway in a steady, learnable pattern. Pulling the mouse (or finger) down against the climb cancels it, and when you stop firing the view settles back to where you were aiming
+  - Scoped weapons are only accurate once fully scoped in. The shotgun fires a fixed pattern (one pellet in the centre, an inner and an outer ring), so the same aim always does the same damage
+  - The crosshair gap is exactly the edge of the spread cone on screen, and bullets go exactly where the crosshair is on the frame you click
+  - Raw mouse input (no OS acceleration) where the browser allows it, instant hit markers that the server then confirms, and the gun model sways behind fast turns
 - **Kill streaks**: 3 kills Crispy Skin (+50 shield), 5 kills Hot Fries (rapid fire), 8 kills Golden Spud (heal, shield, speed)
 - **Ammo and grenade pickups**, health regeneration, spawn protection (2.5 s), rocket and grenade knockback, 5 s respawn timer
 - **Safe until you start:** after joining (or while the *Click to play* card is up) nobody can hurt you, and you can't hurt anyone, until you click or tap to play. Other players see you as 💤 *joining*
@@ -210,7 +215,8 @@ How it works:
   - Movement, collision with step-up, raycasts and the body/head hit spheres ([physics.js](shared/physics.js)).
 - **Client** ([public/js/main.js](public/js/main.js)):
   - Movement is predicted locally and sent to the server.
-  - Other players are drawn about 110 ms in the past for smooth movement.
+  - The server sends snapshots every tick (30 per second), each stamped with the server time. Other players are placed on that timeline (not by when packets arrive) and drawn a little in the past: about 1.6 snapshot gaps plus the measured network jitter, usually 60–110 ms. If a snapshot is late, they keep moving along their last path for up to 100 ms.
+  - When frames get slow (under about 45 fps for 1.5 s), the game lowers the render resolution in steps, and raises it again when there is headroom.
   - The client checks for hits first, then the server re-checks every hit ([Server-side checks](#server-side-checks)).
   - The first-person gun is drawn in a separate pass so it never clips into walls.
 - **Generated assets:**
@@ -225,8 +231,8 @@ All messages are JSON with a `t` (type) field.
 
 | Direction | Types |
 | --- | --- |
-| Client → server | `join` (name, colour, hat, weapon, mode, plus `room` / `create` / `bots` / `difficulty`), `ready` (the player clicked or tapped to start), `st` (movement state), `shot`, `rocket`, `nade`, `melee`, `respawn`, `loadout`, `chat`, `pong`, `leave`, `dbg_tp` (test only) |
-| Server → client | `welcome` (now with `bots` and `difficulty`), `ready` (a player started), `err`, `pj` / `pl` (player joined / left), `s` (snapshot), `spawn`, `hurt`, `hitc` (hit confirm), `kill`, `perk`, `boom`, `fx`, `pick`, `inv`, `ammo`, `tp` (movement rejected, snap back), `chat`, `board`, `end`, `round`, `hillmove`, `ping` |
+| Client → server | `join` (name, colour, hat, weapon, mode, plus `room` / `create` / `bots` / `difficulty`), `ready` (the player clicked or tapped to start), `st` (movement state), `shot` (with `o`, the eye position, and `rt`, the server time the shooter was seeing), `rocket`, `nade`, `melee`, `respawn`, `loadout`, `chat`, `pong`, `leave`, `dbg_tp` (test only) |
+| Server → client | `welcome` (now with `bots` and `difficulty`), `s` carries `st` (server time), `ready` (a player started), `err`, `pj` / `pl` (player joined / left), `s` (snapshot), `spawn`, `hurt`, `hitc` (hit confirm), `kill`, `perk`, `boom`, `fx`, `pick`, `inv`, `ammo`, `tp` (movement rejected, snap back), `chat`, `board`, `end`, `round`, `hillmove`, `ping` |
 
 Snapshot player entries end with `ready` (index 12) and `hidden` (index 13). `kill` carries the victim position `p` so every client can play the death effect in the right place.
 
@@ -236,9 +242,10 @@ Snapshot player entries end with `ready` (index 12) and `hidden` (index 13). `ki
 
 The server validates what clients send:
 
-- **Hits** are re-checked with lag compensation. The server keeps about one second of position history per player and confirms that the shot actually passed through the target, with no wall in the way. Headshots only count if the shot crosses the head. Teammates can't be damaged.
+- **Hits** are re-checked with lag compensation. The server keeps about one second of position history per player. Each shot says which moment the shooter was seeing (`rt`), so the server rewinds the target to exactly that moment (and one or two ticks either side for timing jitter) and checks that the shot passed through it, with no wall in the way. Shots at where someone *used to be* are refused. Headshots only count if the shot crosses the head. Teammates can't be damaged.
+- **Shot origin:** shots fire from the shooter's camera position if it is within 1.6 m of where the server has them and not through a wall; otherwise from the server's position.
 - **Ammo** is tracked per life, so a client can't fire more rounds than it owns. Pickups top it up.
-- **Fire rate**, melee rate and grenade count are enforced.
+- **Fire rate**, melee rate and grenade count are enforced. Each weapon slot books one full interval per shot and a shot may arrive a little early (network jitter), so honest players are never refused but firing faster than the gun for more than a moment is.
 - **Movement** is speed-checked, with allowance for jumps, explosions and the Golden Spud boost. Teleports and positions inside walls are rejected and the client is snapped back.
 - **Not started yet:** a player who hasn't sent `ready` can't move, shoot, throw, melee, pick things up or hold the hill, and can't be damaged.
 - **Hidden** is decided by the server (inside a hiding place and no attack for 1.5 s), so bots and other players get the same answer.
@@ -285,6 +292,9 @@ There is no automated test suite in the repository. These checks were run during
 - **Bots:** private rooms (link, Create unticked, a friend joining) have 0 bots. Create with the box ticked and Quick Play have 5 bots plus the human.
 - **Vercel-style split:** the built page served from one port and the game server on another. The full room-link test passed with no page errors.
 - **Safe until you start:** an Expert Quick Play room, the player standing at spawn without sending `ready` for 15 s: 0 damage. After `ready`: hit 8 times and killed twice in 30 s. Snapshots show `ready` going 0 → 1.
+- **Hit registration** (a Node client that tracks snapshots like the browser and fires at bots it can see): every hit check passed at 0 and 160 ms round trip in a server-side count. Seen from the client, 100% / 96% / 88% of shots were confirmed at 0 / 160 / 300 ms; the rest hit bots that another test client killed first. Shots at positions 450 ms old were refused unless the target was still on that line.
+- **Fire rate:** SMG, rifle and DMR fired at their exact rates with 0–60 ms random delays: 120 of 120 shots accepted. Firing 1.6× too fast: the extra shots were refused.
+- **Server tick:** snapshots arrive every 33.3 ms (they were 46–48 ms on Windows before the loop fix).
 - **Mobile:** headless Chrome emulating an 844×390 landscape phone with touch: the touch layout shows, tapping the card starts the game, no page errors. The desktop page also loads and enters a game with no errors.
 
 Not yet confirmed:
@@ -328,6 +338,11 @@ Not yet confirmed:
    - Bot difficulty (`DIFFICULTY` in [constants.js](shared/constants.js)). Bots now also throw grenades and strafe.
    - Funny per-character deaths ([deathfx.js](public/js/deathfx.js)) with new sounds, banana-peel slipping and screen gags.
    - Graphics: PBR materials and environment lighting, bevelled and bump-mapped level blocks, livelier characters, detailed guns, better explosions, minimap and HUD polish.
+9. **Shooting and network feel:**
+   - Per-weapon handling: aim speed, bloom, recoil patterns with recovery, first-shot accuracy, fixed shotgun pattern, exact crosshair, raw mouse input, gun sway, instant hit markers.
+   - Shots use this frame's aim (they used to lag one frame behind the mouse) and keep an exact fire rate even on slow frames.
+   - Snapshots every tick with server time; smooth, jitter-aware interpolation with short extrapolation; precise lag compensation with `rt` and the shooter's eye position; jitter-tolerant fire-rate check per weapon slot.
+   - A fixed 30 Hz server loop that stays exact on coarse timers, and automatic resolution scaling when frames are slow.
 
 ---
 

@@ -14,6 +14,7 @@ import * as T from './touch.js';
 const $ = id => document.getElementById(id);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const r2 = v => Math.round(v * 100) / 100;
+const isNum = v => typeof v === "number" && Number.isFinite(v);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const nowMs = () => performance.now();
 
@@ -89,9 +90,13 @@ vmRim.position.set(-1.5, 0.5, -1);
 vmScene.add(vmRim);
 
 // Apply the graphics preset: resolution, shadows (materials recompile when shadows toggle)
+// dynScale: automatic resolution scaling (1 = the preset's full resolution), see adaptResolution()
+let dynScale = 1;
+const pixelRatio = () => Math.max(0.6, Math.min(window.devicePixelRatio, Q().ratio) * dynScale);
 function applyQuality() {
   const q = Q();
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, q.ratio));
+  dynScale = 1;
+  renderer.setPixelRatio(pixelRatio());
   const changed = renderer.shadowMap.enabled !== q.shadows;
   renderer.shadowMap.enabled = q.shadows;
   if (sun.shadow.mapSize.x !== q.shadowSize) {
@@ -112,6 +117,33 @@ function resize() {
   document.body.classList.toggle('portrait', h > w);
 }
 window.addEventListener('resize', resize);
+
+// Keep the game smooth: if frames take too long for a couple of seconds, render at a lower
+// resolution (in small steps); when there is plenty of headroom again, step back up.
+const perf = { ema: 16.7, slowFor: 0, fastFor: 0, failed: new Map() };
+function adaptResolution(frameMs, dt) {
+  if (frameMs > 250) return; // tab was in the background: not a real frame
+  perf.ema += (frameMs - perf.ema) * 0.05;
+  // under ~45 fps is slow; at or near a 60 Hz screen's full rate is fine
+  if (perf.ema > 22) { perf.slowFor += dt; perf.fastFor = 0; }
+  else if (perf.ema < 18) { perf.fastFor += dt; perf.slowFor = 0; }
+  else { perf.slowFor = perf.fastFor = 0; }
+  let next = dynScale;
+  if (perf.slowFor > 1.5 && dynScale > 0.55) {
+    next = Math.round((dynScale - 0.15) * 100) / 100;
+    perf.failed.set(dynScale, (perf.failed.get(dynScale) || 0) + 1);
+  } else if (dynScale < 1) {
+    // try the next step up after a while; wait longer each time that step proved too slow
+    const up = Math.min(1, Math.round((dynScale + 0.15) * 100) / 100);
+    if (perf.fastFor > 5 * (1 + 3 * (perf.failed.get(up) || 0))) next = up;
+  }
+  if (next !== dynScale) {
+    dynScale = next;
+    perf.slowFor = perf.fastFor = 0;
+    renderer.setPixelRatio(pixelRatio());
+    resize();
+  }
+}
 window.addEventListener('orientationchange', () => setTimeout(resize, 200));
 applyQuality();
 
@@ -125,6 +157,8 @@ const G = {
   readySent: false,   // told the server we've started (until then nobody can hurt us)
   difficulty: 'normal', bots: false,
   hideMeshes: [], ambient: null, groundDetail: null, myHide: -1, envRT: null,
+  // network clock: server time ~= performance.now() + clk. Remote players are drawn interpDelay ms in the past.
+  frameMs: 16, clk: null, clkAt: 0, jitter: 0, interpDelay: 90, lastSnapSt: 0, snapGap: 33, lastHitPredict: 0,
 };
 const me = {
   x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, onGround: false, yaw: 0, pitch: 0,
@@ -133,8 +167,10 @@ const me = {
   hotfriesUntil: 0, goldenUntil: 0, protected: false, lastSend: 0, nadeCd: 0, meleeCd: 0, autoReload: false,
   meleeAnim: 0, throwAnim: 0, camY: 0, shake: 0, bobT: 0,
   hidden: false, slipUntil: 0, slipDir: 0, roll: 0, wasGround: true, fallV: 0, heartAt: 0,
+  // recoil: a view offset on top of where you aim (kicks up while firing, settles after), plus spread bloom
+  recP: 0, recY: 0, recPendP: 0, recPendY: 0, bloom: 0, burst: 0, lastShotAt: 0, slotNext: [0, 0],
 };
-const input = { keys: {}, mouseDown: false, rightDown: false, triggerPressed: false };
+const input = { keys: {}, mouseDown: false, rightDown: false, triggerPressed: false, triggerAt: 0 };
 const dfx = new DeathFX(scene);
 
 // True while the player is actually controlling their spud (not on a menu or overlay).
@@ -732,7 +768,7 @@ function handle(m) {
     case 's': onSnap(m); break;
     case 'spawn': onSpawn(m); break;
     case 'hurt': onHurt(m); break;
-    case 'hitc': showHitmarker(m.hd, m.k); A.playHit(m.hd); break;
+    case 'hitc': onHitConfirm(m); break;
     case 'kill': onKill(m); break;
     case 'perk': onPerk(m); break;
     case 'boom': onBoom(m); break;
@@ -766,6 +802,7 @@ function handle(m) {
 
 function onWelcome(m) {
   G.myId = m.id;
+  G.clk = null; G.lastSnapSt = 0; G.jitter = 0;
   G.room = m.code;
   G.pub = m.pub;
   G.rotate = m.rotate !== false;
@@ -958,8 +995,29 @@ function clearPlayers() {
   for (const id of [...G.players.keys()]) removePlayer(id);
 }
 
-function onSnap(m) {
+// Snapshot clock. Each snapshot carries the server time it was taken (st). We keep
+//   clk = the largest (st - arrival) seen, i.e. the offset measured over the fastest delivery,
+// let it drift down slowly so it can follow clock drift, and track how late snapshots usually
+// arrive (jitter). Remote players are drawn at serverNow - interpDelay, where the delay is just
+// big enough to always have two snapshots to blend between.
+function syncClock(st) {
   const t = nowMs();
+  const sample = st - t;
+  if (G.clk === null || Math.abs(sample - G.clk) > 1500) { G.clk = sample; G.jitter = 0; }
+  else {
+    G.clk = Math.max(sample, G.clk - (t - G.clkAt) * 0.002);
+    G.jitter += (Math.min(250, G.clk - sample) - G.jitter) * 0.08;
+  }
+  G.clkAt = t;
+  if (G.lastSnapSt) G.snapGap += (clamp(st - G.lastSnapSt, 10, 200) - G.snapGap) * 0.1;
+  G.lastSnapSt = st;
+}
+const serverNow = () => nowMs() + (G.clk ?? 0);
+function targetInterpDelay() { return clamp(G.snapGap * 1.6 + G.jitter * 1.8 + 8, 45, 250); }
+
+function onSnap(m) {
+  if (isNum(m.st)) syncClock(m.st);
+  const t = isNum(m.st) ? m.st : serverNow();
   for (const a of m.pl) {
     const [id, x, y, z, ya, pi, hp, alive, ws, sh, prot, gold, ready = 1, hidden = 0] = a;
     if (id === G.myId) {
@@ -969,8 +1027,13 @@ function onSnap(m) {
     }
     const p = G.players.get(id);
     if (!p) continue;
-    p.buf.push({ t, x, y, z, ya, pi });
-    if (p.buf.length > 40) p.buf.shift();
+    const last = p.buf[p.buf.length - 1];
+    if (!last || t > last.t) { // skip out-of-order or duplicate snapshots
+      // a respawn or teleport: don't slide across the map, jump there
+      if (last && Math.hypot(x - last.x, z - last.z) > 8) p.buf.length = 0;
+      p.buf.push({ t, x, y, z, ya, pi });
+      if (p.buf.length > 40) p.buf.shift();
+    }
     if (!p.pos) p.pos = { x, y, z, ya, pi };
     p.alive = !!alive; p.hp = hp; p.wslot = ws; p.prot = !!prot; p.gold = !!gold;
     p.ready = !!ready; p.hidden = !!hidden;
@@ -993,32 +1056,48 @@ function onSnap(m) {
   for (const [id, pm] of G.projMeshes) if (!seen.has(id)) { scene.remove(pm); G.projMeshes.delete(id); }
   m.pk.forEach((a, i) => { if (G.pickupMeshes[i]) G.pickupMeshes[i].visible = !!a; });
   G.teamScores = m.ts;
-  G.endsAt = t + m.tl * 1000;
+  G.endsAt = nowMs() + m.tl * 1000;
   G.hill = m.hill || null;
 }
 
+function lerpSnap(a, c, f) {
+  let dy = c.ya - a.ya;
+  while (dy > Math.PI) dy -= Math.PI * 2;
+  while (dy < -Math.PI) dy += Math.PI * 2;
+  return { x: a.x + (c.x - a.x) * f, y: a.y + (c.y - a.y) * f, z: a.z + (c.z - a.z) * f, ya: a.ya + dy * f, pi: a.pi + (c.pi - a.pi) * f };
+}
+// Where a remote player was at server time rt: blend the two snapshots around it, or
+// carry on along the last movement for a moment if the next snapshot is late.
+function sampleBuf(b, rt) {
+  if (rt <= b[0].t) return { ...b[0] };
+  const n = b.length;
+  if (rt >= b[n - 1].t) {
+    if (n < 2) return { ...b[n - 1] };
+    const a = b[n - 2], c = b[n - 1];
+    const ahead = Math.min(rt - c.t, 100); // extrapolate at most 100 ms
+    const f = 1 + ahead / Math.max(1, c.t - a.t);
+    const s = lerpSnap(a, c, f);
+    s.y = Math.max(s.y, Math.min(a.y, c.y)); // never push them through the floor
+    return s;
+  }
+  for (let i = n - 2; i >= 0; i--) {
+    if (b[i].t <= rt) return lerpSnap(b[i], b[i + 1], (rt - b[i].t) / Math.max(1, b[i + 1].t - b[i].t));
+  }
+  return { ...b[0] };
+}
+// The server time we're currently showing other players at (sent with shots for lag compensation)
+const renderTime = () => serverNow() - G.interpDelay;
+
 function interpolatePlayers(dt) {
   const now = nowMs();
-  const rt = now - 110;
+  // ease the delay toward its target so the view never jumps in time
+  G.interpDelay += (targetInterpDelay() - G.interpDelay) * Math.min(1, dt * 2);
+  const rt = renderTime();
   for (const p of G.players.values()) {
     if (!p.mesh) continue;
     const b = p.buf;
     if (b.length) {
-      let s = b[b.length - 1];
-      if (rt <= b[0].t) s = b[0];
-      else {
-        for (let i = b.length - 2; i >= 0; i--) {
-          if (b[i].t <= rt) {
-            const a = b[i], c = b[i + 1];
-            const f = clamp((rt - a.t) / Math.max(1, c.t - a.t), 0, 1);
-            let dy = c.ya - a.ya;
-            while (dy > Math.PI) dy -= Math.PI * 2;
-            while (dy < -Math.PI) dy += Math.PI * 2;
-            s = { x: a.x + (c.x - a.x) * f, y: a.y + (c.y - a.y) * f, z: a.z + (c.z - a.z) * f, ya: a.ya + dy * f, pi: a.pi + (c.pi - a.pi) * f };
-            break;
-          }
-        }
-      }
+      const s = sampleBuf(b, rt);
       const prev = p.pos;
       p.pos = { ...s };
       const step = prev ? Math.hypot(s.x - prev.x, s.z - prev.z) : 0;
@@ -1104,6 +1183,7 @@ function onSpawn(m) {
   const info = myInfo();
   if (info) info.weapon = m.w;
   me.slipUntil = 0; me.roll = 0;
+  resetRecoil();
   if (!isActive()) showClickToPlay();
 }
 
@@ -1247,10 +1327,12 @@ function lock() {
     onStarted();
     return;
   }
+  // ask for raw mouse input (no OS pointer acceleration) for 1:1 aim; fall back if unsupported
+  const plain = () => { try { const r = canvas.requestPointerLock(); if (r && r.catch) r.catch(() => {}); } catch { /* ignore */ } };
   try {
-    const r = canvas.requestPointerLock();
-    if (r && r.catch) r.catch(() => {});
-  } catch { /* ignore */ }
+    const r = canvas.requestPointerLock({ unadjustedMovement: true });
+    if (r && r.catch) r.catch(plain); else if (!r) { /* old browsers return undefined and lock anyway */ }
+  } catch { plain(); }
 }
 
 // The first time the player starts after joining, the server lifts the "not ready" protection.
@@ -1312,7 +1394,7 @@ document.addEventListener('keydown', e => {
 canvas.addEventListener('mousedown', e => {
   if (!G.inGame) return;
   if (!G.locked) { if (me.alive && !touchMode()) lock(); return; }
-  if (e.button === 0) { input.mouseDown = true; input.triggerPressed = true; }
+  if (e.button === 0) { input.mouseDown = true; input.triggerPressed = true; input.triggerAt = nowMs(); }
   if (e.button === 2) input.rightDown = true;
 });
 document.addEventListener('mouseup', e => {
@@ -1322,10 +1404,10 @@ document.addEventListener('mouseup', e => {
 document.addEventListener('contextmenu', e => { if (G.inGame) e.preventDefault(); });
 document.addEventListener('mousemove', e => {
   if (!G.locked || !me.alive) return;
-  const zoom = me.ads ? 1 + (W().zoom - 1) * me.adsT : 1;
-  const s = 0.0022 * settings.sens / zoom;
-  me.yaw -= e.movementX * s;
-  me.pitch = clamp(me.pitch - e.movementY * s, -1.5, 1.5);
+  // some browsers report a huge bogus jump right after locking or on focus changes: ignore it
+  if (Math.abs(e.movementX) > 500 || Math.abs(e.movementY) > 500) return;
+  const s = 0.0022 * settings.sens / lookScale();
+  applyLook(-e.movementX * s, -e.movementY * s);
 });
 let lastWheel = 0;
 document.addEventListener('wheel', () => {
@@ -1404,7 +1486,11 @@ function startReload() {
 
 function switchSlot(s) {
   if (s === me.slot || !me.alive) return;
+  // each gun keeps its own cooldown, and a fresh burst starts accurate
+  me.slotNext[me.slot] = me.nextFire;
   me.slot = s;
+  me.nextFire = me.slotNext[s] || 0;
+  me.bloom = 0; me.burst = 0;
   me.reloadingUntil = 0;
   me.switchUntil = nowMs() + 350;
   A.playSwitch();
@@ -1416,21 +1502,44 @@ function aimDir() {
   camera.getWorldDirection(tmpV);
   return [tmpV.x, tmpV.y, tmpV.z];
 }
-function jitterDir(d, spread) {
-  if (spread <= 0) return d;
+// Turn the aim direction by small angles (radians) right and up, in view space.
+function offsetDir(d, ox, oy) {
+  if (!ox && !oy) return d;
   const f = new THREE.Vector3(...d);
   tmpR.set(1, 0, 0).applyQuaternion(camera.quaternion);
   tmpU.set(0, 1, 0).applyQuaternion(camera.quaternion);
-  const a = Math.random() * Math.PI * 2, r = Math.sqrt(Math.random()) * spread;
-  f.addScaledVector(tmpR, Math.cos(a) * r).addScaledVector(tmpU, Math.sin(a) * r).normalize();
+  f.addScaledVector(tmpR, Math.tan(ox)).addScaledVector(tmpU, Math.tan(oy)).normalize();
   return [f.x, f.y, f.z];
 }
+// Where pellet i of n lands inside the spread cone.
+// Single bullets: random, weighted toward the middle of the crosshair.
+// Shotguns: a fixed, slightly turned pattern (one pellet dead centre, an inner and an outer ring),
+// so the same aim always does the same damage.
+function pelletOffset(i, n, spread, rot) {
+  if (spread <= 0) return [0, 0];
+  if (n > 1) {
+    if (i === 0) return [0, 0];
+    const ring = i % 2 ? 1 : 0.5;
+    const a = ((i - 1) / (n - 1)) * Math.PI * 2 + rot + (Math.random() - 0.5) * 0.25;
+    const r = spread * ring * (0.88 + Math.random() * 0.12);
+    return [Math.cos(a) * r, Math.sin(a) * r];
+  }
+  const a = Math.random() * Math.PI * 2, r = spread * Math.pow(Math.random(), 1.35);
+  return [Math.cos(a) * r, Math.sin(a) * r];
+}
+// How aimed-in you are for accuracy. Scopes only become accurate right at the end of the scope-in.
+function aimAmount(w) {
+  if (!me.ads) return 0;
+  return w.scope ? Math.pow(me.adsT, 3) : me.adsT;
+}
+// The current cone half-angle in radians (also drives the crosshair size)
 function currentSpread() {
   const w = W();
-  let s = w.spread + (w.adsSpread - w.spread) * (me.ads ? me.adsT : 0);
-  s += w.moveSpread * Math.min(1, Math.hypot(me.vx, me.vz) / PLAYER.speed);
+  const a = aimAmount(w);
+  let s = w.spread + (w.adsSpread - w.spread) * a;
+  s += w.moveSpread * Math.min(1, Math.hypot(me.vx, me.vz) / PLAYER.speed) * (1 - 0.5 * a);
   if (!me.onGround) s += 0.03;
-  return s;
+  return s + me.bloom * (1 - 0.5 * a);
 }
 
 function muzzleWorld() {
@@ -1438,11 +1547,67 @@ function muzzleWorld() {
   return v.applyQuaternion(camera.quaternion).add(camera.position);
 }
 
-function tryFire() {
+// ---------------------------------------------------------------- recoil
+// Each shot pushes the view up (and a little sideways) on top of where you aim. Automatic guns
+// sway in a steady, learnable wave. Pulling the mouse/finger against the kick cancels it, and
+// when you stop firing the view settles back where you were aiming.
+function resetRecoil() {
+  me.recP = me.recY = me.recPendP = me.recPendY = 0;
+  me.bloom = 0; me.burst = 0; me.lastShotAt = 0; me.slotNext = [0, 0];
+}
+function kickRecoil(w) {
+  const t = nowMs();
+  me.burst = t - me.lastShotAt < w.rate * 1.8 + 60 ? me.burst + 1 : 0;
+  me.lastShotAt = t;
+  const aim = me.ads ? 0.65 : 1;
+  const ramp = Math.min(1, 0.55 + me.burst * 0.15); // the first shots of a burst kick less
+  me.recPendP += w.kickV * aim * ramp * (0.92 + Math.random() * 0.16);
+  const side = w.auto
+    ? Math.sin(me.burst * 0.75 + 0.6) * 0.8 + (Math.random() - 0.5) * 0.4
+    : (Math.random() - 0.5) * 1.6;
+  me.recPendY += w.kickH * aim * side;
+  me.bloom = Math.min(w.bloomMax, me.bloom + w.bloom);
+  vm.kick = w.vmKick;
+  vm.kickSide = side;
+}
+function updateRecoil(dt, w) {
+  // the kick arrives over a few frames instead of snapping
+  const k = Math.min(1, dt * 30);
+  const dp = me.recPendP * k, dy = me.recPendY * k;
+  me.recPendP -= dp; me.recPendY -= dy;
+  me.recP = Math.min(0.35, me.recP + dp);
+  me.recY = clamp(me.recY + dy, -0.12, 0.12);
+  const resting = nowMs() - me.lastShotAt > w.rate + 70;
+  if (resting) {
+    const d = Math.exp(-dt * w.recover);
+    me.recP *= d; me.recY *= d;
+    me.bloom = Math.max(0, me.bloom - w.bloomRec * dt);
+  }
+}
+// Mouse/touch look. Pulling against the recoil first uses up the recoil offset.
+function applyLook(dyaw, dpitch) {
+  if (dpitch < 0 && me.recP > 0) { const take = Math.min(me.recP, -dpitch); me.recP -= take; dpitch += take; }
+  if (dyaw * me.recY < 0) {
+    const take = Math.min(Math.abs(me.recY), Math.abs(dyaw));
+    me.recY -= Math.sign(me.recY) * take;
+    dyaw -= Math.sign(dyaw) * take;
+  }
+  me.yaw += dyaw;
+  me.pitch = clamp(me.pitch + dpitch, -1.5, 1.5);
+  vm.swayX += dyaw; vm.swayY += dpitch;
+}
+// Look sensitivity is scaled by zoom so the same hand movement covers the same part of the screen.
+function lookScale() {
+  const w = W();
+  return me.ads ? 1 + (w.zoom - 1) * me.adsT : 1;
+}
+
+function tryFire(catchUp = 0) {
   const t = nowMs();
   const w = W();
   if (!me.alive || G.state !== 'playing' || G.chatOpen) return;
-  if (!w.auto && !input.triggerPressed) return;
+  // semi-auto: a click shortly before the gun is ready still fires (buffered), an old one doesn't
+  if (!w.auto && (!input.triggerPressed || t - input.triggerAt > 220)) { input.triggerPressed = false; return; }
   if (t < me.switchUntil || me.reloadingUntil) { input.triggerPressed = false; return; }
   if (t < me.nextFire) return;
   const a = me.ammo[me.slot];
@@ -1454,7 +1619,10 @@ function tryFire() {
   }
   input.triggerPressed = false;
   a.mag--;
-  me.nextFire = t + w.rate / (t < me.hotfriesUntil ? 1.5 : 1);
+  // keep an exact fire rate even though we only fire on frames: a shot that was due part-way
+  // through the last frame counts from when it was due (at most one frame back)
+  const interval = w.rate / (t < me.hotfriesUntil ? 1.5 : 1);
+  me.nextFire = Math.max(me.nextFire, t - Math.min(interval, catchUp, 100)) + interval;
   me.protected = false;
   const o = [camera.position.x, camera.position.y, camera.position.z];
   const fwd = aimDir();
@@ -1464,11 +1632,13 @@ function tryFire() {
     send({ t: 'rocket', d: fwd.map(r2) });
   } else {
     const spread = currentSpread();
+    const rot = Math.random() * Math.PI * 2;
     const boxes = G.map.boxes;
     const ends = [], hits = [], dirs = [];
     for (let i = 0; i < w.pellets; i++) {
-      const d = jitterDir(fwd, spread);
-      dirs.push(d.map(v => Math.round(v * 10000) / 10000));
+      const [ox, oy] = pelletOffset(i, w.pellets, spread, rot);
+      const d = offsetDir(fwd, ox, oy).map(v => Math.round(v * 10000) / 10000);
+      dirs.push(d);
       let best = raycastMap(o, d, boxes, 300);
       let hit = null;
       for (const p of G.players.values()) {
@@ -1491,11 +1661,19 @@ function tryFire() {
       }
       if (i < 5) tracer(muzzle, end);
     }
-    send({ t: 'shot', e: ends.slice(0, 4), h: hits, d: dirs });
+    // the server rewinds the other players to exactly what we saw (rt) and fires from our eye (o)
+    send({ t: 'shot', e: ends.slice(0, 4), h: hits, d: dirs, o: o.map(v => Math.round(v * 1000) / 1000), rt: Math.round(renderTime()) });
+    // instant hit feedback; the server's confirmation follows a moment later
+    // (not on spawn-protected targets: those take no damage)
+    const hurtable = hits.filter(h => !G.players.get(h.id)?.prot);
+    if (hurtable.length) {
+      const hd = hurtable.some(h => h.hd);
+      showHitmarker(hd, false);
+      A.playHit(hd);
+      G.lastHitPredict = t;
+    }
   }
-  me.pitch = clamp(me.pitch + w.recoil * (me.ads ? 0.6 : 1), -1.5, 1.5);
-  me.yaw += (Math.random() - 0.5) * w.recoil * 0.6;
-  vm.kick = 1;
+  kickRecoil(w);
   if (me.hidden) { me.hidden = false; onHiddenChange(); } // firing gives your bush away
   muzzleFlash(muzzle, true);
   A.playShot(curKey());
@@ -1559,7 +1737,7 @@ function bulletHole(o, d, t) {
 }
 
 // ---------------------------------------------------------------- viewmodel
-const vm = { gun: null, key: null, kick: 0, flash: null, flashUntil: 0 };
+const vm = { gun: null, key: null, kick: 0, kickSide: 0, swayX: 0, swayY: 0, flash: null, flashUntil: 0 };
 {
   const fm = new THREE.MeshBasicMaterial({ map: M.flashTexture(), color: 0xffe0a0, transparent: true, opacity: 1, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending });
   vm.flash = new THREE.Mesh(new THREE.PlaneGeometry(0.34, 0.34), fm);
@@ -1600,7 +1778,12 @@ function updateViewmodel(dt) {
   pos.x += Math.sin(me.bobT) * 0.012 * bobAmt;
   pos.y += Math.abs(Math.cos(me.bobT)) * 0.014 * bobAmt;
   pos.z += vm.kick * 0.07;
-  let rx = vm.kick * 0.12, ry = 0, rz = 0;
+  // sway: the gun trails a little behind fast turns (much less when aiming down sights)
+  const sway = 1 - me.adsT * 0.85;
+  pos.x += clamp(vm.swayX, -0.4, 0.4) * 0.08 * sway;
+  pos.y -= clamp(vm.swayY, -0.4, 0.4) * 0.08 * sway;
+  vm.swayX *= Math.exp(-dt * 12); vm.swayY *= Math.exp(-dt * 12);
+  let rx = vm.kick * 0.12, ry = vm.kick * vm.kickSide * 0.03, rz = -vm.kick * vm.kickSide * 0.05;
   if (me.reloadingUntil) {
     const p = clamp((t - me.reloadStart) / (me.reloadingUntil - me.reloadStart), 0, 1);
     const s = Math.sin(p * Math.PI);
@@ -1789,6 +1972,14 @@ function updateFx(dt) {
 }
 
 // ---------------------------------------------------------------- HUD
+// We already showed a hitmarker when we fired; the server's word upgrades it (headshot, kill)
+// and only plays a sound again if this hit wasn't predicted (a grenade, a rocket, a late pellet).
+function onHitConfirm(m) {
+  const predicted = nowMs() - G.lastHitPredict < 350;
+  if (m.k || !predicted) { showHitmarker(m.hd, m.k); A.playHit(m.hd); }
+  else if (m.hd) showHitmarker(true, false);
+}
+
 let hitTimer = 0;
 function showHitmarker(head, kill) {
   const el = $('hitmarker');
@@ -2144,7 +2335,10 @@ function updateHud(dt) {
   }
   ch.classList.toggle('enemy', over);
   G.overEnemy = over;
-  const gap = 4 + currentSpread() * 700 * (camera.fov / settings.fov);
+  // the gap is exactly the edge of the spread cone on screen
+  const target = 3 + Math.tan(currentSpread()) / Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) * (window.innerHeight / 2);
+  crossGap += (target - crossGap) * Math.min(1, dt * 25);
+  const gap = crossGap;
   ch.children[0].style.top = (-gap - 9) + 'px';
   ch.children[1].style.top = gap + 'px';
   ch.children[2].style.left = (-gap - 9) + 'px';
@@ -2162,6 +2356,8 @@ function updateHud(dt) {
   fpsAcc += dt; fpsN++;
   if (fpsAcc > 0.5) { fps = Math.round(fpsN / fpsAcc); fpsAcc = 0; fpsN = 0; $('stats').textContent = `${fps} fps · ${G.ping} ms`; }
 }
+
+let crossGap = 8;
 
 // ---------------------------------------------------------------- main loop
 function updateLocal(dt) {
@@ -2183,16 +2379,15 @@ function updateLocal(dt) {
     const touching = touchMode() && G.touchActive && !G.chatOpen;
     const tc = T.touch;
     me.ads = ((input.rightDown && G.locked) || (touching && tc.ads)) && !me.reloadingUntil;
-    me.adsT = clamp(me.adsT + (me.ads ? dt : -dt) * 8, 0, 1);
+    me.adsT = clamp(me.adsT + (me.ads ? dt : -dt) / (w.adsTime || 0.15), 0, 1);
+    updateRecoil(dt, w);
 
     // touch look: drag distance in pixels -> radians (a little slower over an enemy = gentle aim assist)
     if (touching) {
       const { dx, dy, pressed } = T.consumeTouch();
-      const zoom = me.ads ? 1 + (w.zoom - 1) * me.adsT : 1;
-      const s = 0.0052 * settings.touchSens / zoom * (G.overEnemy ? 0.6 : 1);
-      me.yaw -= dx * s;
-      me.pitch = clamp(me.pitch - dy * s, -1.5, 1.5);
-      if (pressed) input.triggerPressed = true;
+      const s = 0.0052 * settings.touchSens / lookScale() * (G.overEnemy ? 0.6 : 1);
+      if (dx || dy) applyLook(-dx * s, -dy * s);
+      if (pressed) { input.triggerPressed = true; input.triggerAt = nowMs(); }
     } else T.consumeTouch();
 
     // movement: keyboard, or the touch joystick (analog)
@@ -2237,14 +2432,7 @@ function updateLocal(dt) {
     }
     me.wasGround = me.onGround;
 
-    if (input.mouseDown || input.triggerPressed || (touching && tc.fire)) tryFire();
-
-    if (t - me.lastSend > 1000 / SEND_RATE) {
-      me.lastSend = t;
-      send({ t: 'st', p: [r2(me.x), r2(me.y), r2(me.z)], ya: r2(me.yaw), pi: r2(me.pitch), ws: me.slot });
-    }
-
-    // camera
+    // camera first, so a shot this frame goes exactly where the crosshair is right now
     me.camY += (me.y - me.camY) * Math.min(1, dt * 18);
     if (Math.abs(me.y - me.camY) > 1) me.camY = me.y;
     camera.position.set(me.x, me.camY + PLAYER.eye, me.z);
@@ -2254,9 +2442,24 @@ function updateLocal(dt) {
       me.roll = Math.sin(p * Math.PI) * 0.45 * me.slipDir;
       me.yaw += dt * 5 * me.slipDir * Math.sin(p * Math.PI);
     } else me.roll *= Math.exp(-dt * 10);
-    camera.rotation.set(me.pitch, me.yaw, me.roll);
+    camera.rotation.set(clamp(me.pitch + me.recP, -1.55, 1.55), me.yaw + me.recY, me.roll);
     const zoom = 1 + (w.zoom - 1) * me.adsT;
     camera.fov = settings.fov / zoom;
+    camera.updateMatrixWorld();
+
+    if (input.mouseDown || input.triggerPressed || (touching && tc.fire)) {
+      // on a slow frame a fast automatic can owe more than one shot: fire them (up to 3)
+      for (let n = 0; n < 3; n++) {
+        const before = me.nextFire;
+        tryFire(G.frameMs);
+        if (me.nextFire === before || !W().auto || nowMs() < me.nextFire) break;
+      }
+    }
+
+    if (t - me.lastSend > 1000 / SEND_RATE) {
+      me.lastSend = t;
+      send({ t: 'st', p: [r2(me.x), r2(me.y), r2(me.z)], ya: r2(me.yaw + me.recY), pi: r2(clamp(me.pitch + me.recP, -1.55, 1.55)), ws: me.slot });
+    }
   } else if (me.deathPos) {
     // death cam: look at whoever mashed us
     const [x, y, z] = me.deathPos;
@@ -2306,11 +2509,14 @@ let lastT = nowMs();
 function frame() {
   requestAnimationFrame(frame);
   const t = nowMs();
-  const dt = Math.min(0.05, (t - lastT) / 1000);
+  const frameMs = t - lastT;
+  const dt = Math.min(0.05, frameMs / 1000);
   lastT = t;
   renderPreview(t);
   if (!G.inGame) { if (!$('menu').hidden) renderMenuBackdrop(t, dt); return; }
   if (!G.map) return;
+  G.frameMs = Math.min(frameMs, 250);
+  if (!document.hidden) adaptResolution(frameMs, dt);
   updateLocal(dt);
   interpolatePlayers(dt);
   updateWorld(dt);

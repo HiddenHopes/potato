@@ -228,6 +228,7 @@ class Room {
     p.shield = 0;
     p.alive = true;
     p.spawnAt = now();
+    p.nextShotOk = [0, 0];
     p.lastDamage = 0;
     p.nades = GRENADE.start;
     p.weapon = p.pendingWeapon;
@@ -369,7 +370,42 @@ class Room {
     return true;
   }
 
-  // Lag compensation: did this ray pass through the target at any recent position?
+  // Where a player was at server time t (blended between recorded ticks)
+  posAt(target, t) {
+    const h = target.hist;
+    if (!h || !h.length) return null;
+    if (t <= h[0].t) return h[0];
+    for (let i = h.length - 1; i >= 0; i--) {
+      if (h[i].t <= t) {
+        const a = h[i], b = h[i + 1];
+        if (!b) return a;
+        if (Math.hypot(b.x - a.x, b.z - a.z) > 8) return a; // respawned in between
+        const f = (t - a.t) / Math.max(1, b.t - a.t);
+        return { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f, z: a.z + (b.z - a.z) * f };
+      }
+    }
+    return h[0];
+  }
+
+  // Precise lag compensation: the shooter tells us the server time it was showing (rt).
+  // Test the target there and one tick either side (for timing jitter), with a small margin.
+  rayHitsAt(eye, dir, target, rt, wantHead) {
+    let best = null;
+    for (const dt of [0, -34, 34, -67, 67]) {
+      const h = this.posAt(target, rt + dt);
+      if (!h) continue;
+      const tb = raySphere(eye, dir, h.x, h.y + HITBOX.bodyY, h.z, HITBOX.bodyR + 0.12);
+      const th = raySphere(eye, dir, h.x, h.y + HITBOX.headY, h.z, HITBOX.headR + 0.08);
+      const t = Math.min(tb, th);
+      if (t === Infinity) continue;
+      const head = wantHead && th !== Infinity;
+      if (!best || (head && !best.head) || (head === best.head && t < best.t)) best = { t, head };
+      if (best.head || !wantHead) break; // the closest time match already confirms it
+    }
+    return best;
+  }
+
+  // Fallback (older clients without rt): did this ray pass through the target at any recent position?
   rayHitsHistory(eye, dir, target, maxLag, wantHead) {
     const t0 = now() - maxLag;
     let best = null;
@@ -387,10 +423,17 @@ class Room {
 
   currentWeaponKey(p) { return p.wslot === 1 ? 'pistol' : p.weapon; }
 
+  // Fire rate. Shots can arrive bunched up or spread out by the network, so a shot may come a bit
+  // early, but every shot books one full interval: firing faster than the gun for long gets refused.
   rateOk(p, w) {
     const mult = now() < p.hotfriesUntil ? 1.5 : 1;
     const t = now();
-    if (t - p.lastShot < (w.rate / mult) * 0.7) return false;
+    const interval = w.rate / mult;
+    const slack = Math.min(interval * 0.6, 120) + 40;
+    const slot = p.wslot === 1 ? 1 : 0; // the primary and the pistol each keep their own timing
+    if (!p.nextShotOk) p.nextShotOk = [0, 0];
+    if (t < p.nextShotOk[slot] - slack) return false;
+    p.nextShotOk[slot] = Math.max(t, p.nextShotOk[slot]) + interval;
     p.lastShot = t;
     p.lastAttack = t; // firing gives away a hiding place
     if (t - p.spawnAt < SPAWN_PROTECT * 1000) p.spawnAt = 0; // shooting drops protection
@@ -402,7 +445,16 @@ class Room {
     const key = this.currentWeaponKey(p);
     const w = WEAPONS[key];
     if (w.kind !== 'hit' || !this.rateOk(p, w)) return;
-    const eye = [p.x, p.y + PLAYER.eye, p.z];
+    // fire from where the shooter's camera really was, if that's close to where we have them
+    // (positions arrive 30 times a second, so ours can be a step behind) and not through a wall
+    const srv = [p.x, p.y + PLAYER.eye, p.z];
+    let eye = srv;
+    if (Array.isArray(m.o) && m.o.length === 3 && m.o.every(isNum)) {
+      const dx = m.o[0] - srv[0], dy = m.o[1] - srv[1], dz = m.o[2] - srv[2];
+      const dist = Math.hypot(dx, dy, dz);
+      if (dist < 1.6 && (dist < 0.01 || raycastMap(srv, [dx / dist, dy / dist, dz / dist], this.map.boxes, dist) >= dist)) eye = m.o;
+    }
+    const rt = isNum(m.rt) ? m.rt : null;
     const ends = Array.isArray(m.e) ? m.e.slice(0, 4).filter(e => Array.isArray(e) && e.length === 3 && e.every(isNum)) : [];
     this.broadcast({ t: 'fx', id: p.id, w: key, e: ends.map(e => e.map(r2)) }, p);
 
@@ -410,6 +462,8 @@ class Room {
     const hits = Array.isArray(m.h) ? m.h.slice(0, w.pellets) : [];
     const dirs = Array.isArray(m.d) ? m.d.slice(0, w.pellets).map(normDir) : [];
     const maxLag = Math.min(600, (p.ping || 100) + 250);
+    // rewind no further than one second (and never into the future)
+    const rewind = rt !== null && rt <= now() + 50 && rt >= now() - 1000 ? rt : null;
     const used = new Set();
     const totals = new Map();
     for (const h of hits) {
@@ -420,7 +474,9 @@ class Room {
       const dir = dirs[i];
       if (!dir || used.has(i)) continue;
       used.add(i);
-      const hit = this.rayHitsHistory(eye, dir, target, maxLag, !!h.hd);
+      const hit = rewind !== null
+        ? this.rayHitsAt(eye, dir, target, rewind, !!h.hd)
+        : this.rayHitsHistory(eye, dir, target, maxLag, !!h.hd);
       if (!hit || hit.t > 260) continue;
       if (raycastMap(eye, dir, this.map.boxes, hit.t) < hit.t - 0.6) continue; // wall in the way
       const d = hit.t;
@@ -521,7 +577,7 @@ class Room {
     this.updatePickups();
     if (this.mode === 'hill') this.updateHill(dt);
 
-    if (this.tick % 3 !== 0) this.sendSnapshot();
+    this.sendSnapshot(); // 30 per second, every tick, so other players move smoothly
     if (this.tick % TICK_RATE === 0) this.sendBoard();
   }
 
@@ -676,7 +732,7 @@ class Room {
     const pr = this.projectiles.map(q => [q.id, q.type, r2(q.x), r2(q.y), r2(q.z)]);
     const pk = this.pickups.map(q => (q.active ? 1 : 0));
     const msg = {
-      t: 's', pl, pr, pk,
+      t: 's', st: now(), pl, pr, pk,
       ts: this.teamScores,
       tl: Math.max(0, Math.round((this.endsAt - now()) / 1000)),
     };
@@ -974,19 +1030,26 @@ wss.on('connection', ws => {
   ws.on('error', leave);
 });
 
-let last = now();
+// Fixed-rate game loop. Timers are coarse on some systems (about 15.6 ms steps on Windows, which
+// turned a 33 ms interval into 47 ms), so check often and run a tick each time one is due.
+const TICK_MS = 1000 / TICK_RATE;
+let last = now(), acc = 0;
 setInterval(() => {
   const t = now();
-  const dt = Math.min(0.1, (t - last) / 1000);
+  acc += t - last;
   last = t;
-  for (const [key, room] of rooms) {
-    if (room.emptySince) {
-      if (t - room.emptySince > EMPTY_ROOM_TTL) rooms.delete(key);
-      continue;
+  if (acc > TICK_MS * 4) acc = TICK_MS; // the process was stalled: don't try to catch up all at once
+  while (acc >= TICK_MS) {
+    acc -= TICK_MS;
+    for (const [key, room] of rooms) {
+      if (room.emptySince) {
+        if (t - room.emptySince > EMPTY_ROOM_TTL) rooms.delete(key);
+        continue;
+      }
+      try { room.update(TICK_MS / 1000); } catch (e) { console.error('Room update error', e); }
     }
-    try { room.update(dt); } catch (e) { console.error('Room update error', e); }
   }
-}, 1000 / TICK_RATE);
+}, 8);
 
 server.listen(PORT, () => {
   console.log(`Spud Strike server running at http://localhost:${PORT}`);
